@@ -421,7 +421,7 @@ export async function webSearch(query: string, mode: SearchMode = 'auto', scope?
 async function webSearchKeyed(q: string, mode: SearchMode, scope?: SearchScope): Promise<WebSearchResponse> {
   // Keş açarına rejim və sahə də daxildir — eyni söz fərqli rejimdə fərqli nəticə verir.
   // "v2" — nəticə forması dəyişib (mağaza müqayisəsi); köhnə keş yazıları oxunmasın.
-  const key = `v2|${mode}|${scope || '-'}|${cacheKey(q)}`;
+  const key = `v3|${mode}|${scope || '-'}|${cacheKey(q)}`;
 
   // Artıq gedən axtarış varsa (təkrar sorğu / klientin yenidən soruşması) ona qoşul:
   // yekun 7 saniyəyə hazır olsa onu, olmasa ilkin nəticəni qaytar.
@@ -628,7 +628,8 @@ async function tavilyQuery(q: string, shopsOnly: boolean): Promise<{ results: an
 // Nəticə: ən azı 5 (mövcuddursa), maksimum 10 birbaşa məhsul linki.
 // İstifadəçi tələbi: Google-dakı kimi ilk 5 uyğun elan (qiymətə görə sıralanmır).
 const MIN_RESULTS = 5;
-const MAX_RESULTS = 5;
+// İstifadəçi tələbi (2026-11-29): daha çox məhsul, tək siyahıda ucuzdan bahaya.
+const MAX_RESULTS = 15;
 // Yalnız SIRALAMA üçün təxmini məzənnə — göstərilən qiymət saytdakı kimi qalır.
 const SORT_RATE: Record<string, number> = { AZN: 1, USD: 1.7, EUR: 1.85, RUB: 0.02 };
 
@@ -793,7 +794,8 @@ async function webSearchProducts(rawQ: string, useTavily: boolean, scope?: Searc
   console.log('[webSearch] mağaza müqayisəsi —', q, '| təklif:', storeItems.length, '| min:', Math.round(minPrice), '|',
     offers.map((o) => `${o.site}=${o.price}`).join(', ') || 'boş');
   if (!offers.length) return { ...cls, results: classified };
-  return { ok: true, mode: 'product', summary: '', results: [...offers, ...classified] };
+  // Tək siyahı: mağaza təklifləri və elanlar birlikdə, ucuzdan bahaya.
+  return { ok: true, mode: 'product', summary: '', results: byPrice([...offers, ...classified]) };
 }
 
 async function webSearchClassifieds(rawQ: string, useTavily: boolean, scope?: SearchScope, onPrelim?: OnPrelim): Promise<WebSearchResponse> {

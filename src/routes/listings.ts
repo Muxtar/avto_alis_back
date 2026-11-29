@@ -8,7 +8,7 @@ import { processImages } from '../middleware/imageProcess';
 import { adminAuth, AuthRequest, verifyTokenUserId } from '../middleware/auth';
 import { purchasedListing, reviewStats } from '../services/reviewGating';
 import { normalizeGtin, isRestrictedGtin } from '../services/gtin';
-import { searchWords } from '../services/searchTerms';
+import { searchWords, wordStartConditions } from '../services/searchTerms';
 import { pushAdmins } from '../services/live';
 import { canManageListing } from '../services/bizAccess';
 import { notifyStaffNewReview } from '../services/staffWork';
@@ -47,21 +47,26 @@ router.get('/listings', async (req: Request, res: Response) => {
       // isə ümumiyyətlə axtarılmırdı (saytda kitab var, «kitab» yazanda çıxmırdı).
       const words = searchWords(String(search));
       const terms = words.length ? words : [String(search).trim().toLowerCase()];
+      // Uyğunluq SÖZ BAŞLANĞICI ilədir (services/searchTerms.wordStartConditions) —
+      // «ev» artıq «developer»in içində tapılmır.
+      const inField = (field: string, w: string, rel?: string): Prisma.ListingWhereInput[] =>
+        wordStartConditions(w).map((c) => (rel ? { [rel]: { [field]: c } } : { [field]: c }) as Prisma.ListingWhereInput);
+      const primary = (w: string) => [...inField('title', w), ...inField('category', w), ...inField('brand', w), ...inField('model', w)];
       for (const w of terms) {
         (where.AND as Prisma.ListingWhereInput[]).push({
           OR: [
-            { title: { contains: w, mode: 'insensitive' } },
-            { description: { contains: w, mode: 'insensitive' } },
-            { category: { contains: w, mode: 'insensitive' } },
-            { brand: { contains: w, mode: 'insensitive' } },
-            { model: { contains: w, mode: 'insensitive' } },
-            { city: { contains: w, mode: 'insensitive' } },
-            { user: { name: { contains: w, mode: 'insensitive' } } },
-            { business: { name: { contains: w, mode: 'insensitive' } } },
-            { businessObject: { name: { contains: w, mode: 'insensitive' } } },
+            ...primary(w),
+            ...inField('description', w),
+            ...inField('city', w),
+            ...inField('name', w, 'user'),
+            ...inField('name', w, 'business'),
+            ...inField('name', w, 'businessObject'),
           ],
         });
       }
+      // Ən azı BİR söz elanın ÖZÜNDƏ olmalıdır (başlıq / kateqoriya / marka / model) —
+      // yalnız təsvirdə və ya satıcı adında keçən sözlərlə elan çıxmasın.
+      (where.AND as Prisma.ListingWhereInput[]).push({ OR: terms.flatMap(primary) });
     }
     // Əsas kateqoriya seçiləndə alt-kateqoriyaları da tut (prefix uyğunluğu).
     if (category) (where.AND as Prisma.ListingWhereInput[]).push({ category: { startsWith: category as string } });
@@ -151,7 +156,18 @@ router.get('/listings', async (req: Request, res: Response) => {
       prisma.listing.count({ where }),
     ]);
 
-    res.json({ listings, total, page: parseInt(page as string), totalPages: Math.ceil(total / take) });
+    // Axtarışda məhsul və xidmət AYRI göstərilir — klient hər növün sayını bilsin
+    // (tab-larda say, məhsul yoxdursa xidmətə keçid). Yalnız ilk səhifədə hesablanır.
+    let typeCounts: { PRODUCT: number; SERVICE: number } | undefined;
+    if (search && skip === 0 && req.query.groupBuy !== '1') {
+      const [p, sv] = await Promise.all([
+        prisma.listing.count({ where: { ...where, type: 'PRODUCT' } }),
+        prisma.listing.count({ where: { ...where, type: 'SERVICE' } }),
+      ]);
+      typeCounts = { PRODUCT: p, SERVICE: sv };
+    }
+
+    res.json({ listings, total, page: parseInt(page as string), totalPages: Math.ceil(total / take), typeCounts });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }

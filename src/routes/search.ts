@@ -6,7 +6,7 @@ import { analyzeImage } from '../services/aiText';
 import { imageToSearchQuery, visionSearchEnabled } from '../services/visionSearchAI';
 import { adminAuth, AuthRequest } from '../middleware/auth';
 import { imageSearchLimiter, webSearchLimiter } from '../middleware/rateLimiter';
-import { searchWords } from '../services/searchTerms';
+import { searchWords, matchesAllWords } from '../services/searchTerms';
 import { allowImageHost } from './media';
 import { webSearch, webSearchEnabled, socialHandle, WebResult, type SearchMode, type SearchScope } from '../services/webSearchAI';
 import { isScope } from '../services/webSources';
@@ -326,6 +326,17 @@ router.get('/professionals', async (req: Request, res: Response) => {
         consultationOffers: { where: { active: true }, select: { price: true, durationMinutes: true }, orderBy: { price: 'asc' } },
       },
     });
+    // DƏQİQLİK: baza sorğusu `contains` ilə genişdir (sözün ortasında da tapır:
+    // «ev telefonu» → «Back-end dEVeloper»). Burada süzürük: sorğunun BÜTÜN sözləri
+    // peşə adında SÖZ BAŞLANĞICI ilə olmalıdır (və ya ümumi rejimdə ad uyğun gəlir).
+    if (q) {
+      const words = searchWords(q);
+      const ql0 = q.toLowerCase();
+      const precise = professionals.filter((u) =>
+        [u.profession || '', ...(u.professions || [])].some((p) => matchesAllWords(p, words))
+        || (!byProfessionOnly && (u.name || '').toLowerCase().includes(ql0)));
+      if (precise.length || professionals.length) return res.json({ success: true, professionals: precise });
+    }
     // `professions` massivində Prisma yalnız DƏQİQ uyğunluq (`has`) dəstəkləyir.
     // Ona görə struktur sorğu boş qayıdanda hissəvi uyğunluğu kodda yoxlayırıq
     // (məs. "santex" → "Santexnik"). Yalnız q varsa və nəticə yoxdursa işə düşür.
@@ -342,7 +353,9 @@ router.get('/professionals', async (req: Request, res: Response) => {
           consultationOffers: { where: { active: true }, select: { price: true, durationMinutes: true }, orderBy: { price: 'asc' } },
         },
       });
-      const hit = pool.filter((u) => (u.professions || []).some((p) => p.toLowerCase().includes(ql)));
+      const words = searchWords(q);
+      const hit = pool.filter((u) => (u.professions || []).some((p) => matchesAllWords(p, words)));
+      void ql;
       return res.json({ success: true, professionals: hit.slice(0, 60) });
     }
     res.json({ success: true, professionals });

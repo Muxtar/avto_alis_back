@@ -46,3 +46,26 @@ export function searchWords(query: string): string[] {
     .map(stemWord);
   return Array.from(new Set(words));
 }
+
+// ── SÖZ BAŞLANĞICI ilə uyğunluq ──────────────────────────────────────────────
+// Əvvəl hər söz sahədə `contains` ilə axtarılırdı — sözün ORTASINDA da tapırdı:
+// «ev telefonu» → «Back-end dEVeloper» ("developer"in içində "ev" var) + təsvirdə
+// "telefon" → tamam əlaqəsiz xidmət çıxırdı. İndi söz yalnız SÖZÜN ƏVVƏLİNDƏN
+// uyğun gəlir: «telefon» → «telefonu», «telefonlar» ✓; «ev» → «developer» ✗.
+
+// Mətndə sözdən əvvəl gələ bilən ayırıcılar (Prisma-da regex yoxdur).
+const BOUNDARIES = [' ', '-', '/', '(', '"', '«', '›', ',', '.', '\n'];
+
+/** Prisma sətir sahəsi üçün şərtlər: sahə bu sözlə başlayır və ya içində söz bu köklə başlayır. */
+export function wordStartConditions(word: string): { startsWith?: string; contains?: string; mode: 'insensitive' }[] {
+  return [
+    { startsWith: word, mode: 'insensitive' },
+    ...BOUNDARIES.map((b) => ({ contains: b + word, mode: 'insensitive' as const })),
+  ];
+}
+
+/** Mətndə BÜTÜN sözlər söz başlanğıcı ilə varmı (JS tərəfdə yoxlama). */
+export function matchesAllWords(text: string, words: string[]): boolean {
+  const tokens = String(text || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return words.length > 0 && words.every((w) => tokens.some((t) => t.startsWith(w)));
+}
