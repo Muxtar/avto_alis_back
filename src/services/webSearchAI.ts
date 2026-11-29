@@ -16,10 +16,11 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { resolveFlag } from './settings';
 import { PrismaClient } from '@prisma/client';
-import { searchShops, searchScope, type SearchScope, fetchProductPage, looksLikeProductUrl, refineRelevance, matchesQuery, queryTokens, filterByCategory } from './shopScrapers';
+import { searchShops, searchScope, detectCar, type SearchScope, fetchProductPage, looksLikeProductUrl, refineRelevance, matchesQuery, queryTokens, filterByCategory } from './shopScrapers';
+import { SOURCES, detectScope, CAR_WORDS } from './webSources';
 import { aiRankResults, aiRankEnabled } from './searchRank';
 import { parseIntent, applyIntent, hasFilters } from './searchIntent';
-import { tavilyCarListings, tavilyProductListings, tavilyScopeListings } from './tavilyListings';
+import { tavilyCarListings, tavilyProductListings, tavilyScopeListings, tavilyStoreListings } from './tavilyListings';
 export type { SearchScope };
 
 export interface WebResult {
@@ -32,6 +33,9 @@ export interface WebResult {
   category?: string | null; // saytdakı kateqoriya (uyğunluq süzgəci üçün)
   priceFromIndex?: boolean; // qiymət axtarış indeksindəndir (sayt canlı açılmadı) — dəyişə bilər
   kind?: 'product' | 'social';  // məhsul elanı, yoxsa şəxsin sosial profili
+  // Mənbə növü: 'store' — mağaza (yeni mal, hər mağazadan bir təklif, qiymət müqayisəsi);
+  // 'classified' — elan saytı (yeni və ya işlənmiş ola bilər).
+  sourceType?: 'store' | 'classified';
   platform?: string;      // social üçün: instagram/facebook/linkedin/tiktok/x/youtube/telegram
   handle?: string;        // social üçün: istifadəçi adı (profil şəkli üçün də lazımdır)
   seller?: string | null; // məhsul üçün: satıcının adı (səhifədə görünürsə)
@@ -57,6 +61,8 @@ export interface WebSearchResponse {
   // true → bu İLKİN cavabdır (indeks nəticələri və ya köhnəlmiş keş); canlı yoxlama
   // arxada davam edir, klient bir neçə saniyədən sonra eyni sorğunu təkrar göndərir.
   refining?: boolean;
+  // Axtarışın aparıldığı sahə (istifadəçi seçməyibsə sorğudan təyin olunub).
+  scope?: SearchScope;
 }
 
 const EMPTY: WebSearchResponse = { ok: false, mode: 'product', summary: '', results: [] };
@@ -394,12 +400,28 @@ function startJob(key: string, q: string, mode: SearchMode, scope: SearchScope |
 
 const wait = (ms: number) => new Promise<null>((r) => setTimeout(() => r(null), ms));
 
+// Sahə seçilməyibsə sorğudan təyin olunur: "bmw x5" → maşın, "iphone 17" → elektronika,
+// "santexnik" → xidmətlər, "inək" → kənd təsərrüfatı ... (istifadəçi sonra dəyişə bilər).
+export async function resolveScope(q: string): Promise<SearchScope> {
+  const s = detectScope(q);
+  if (s === 'services' || s === 'realestate') return s;
+  if (CAR_WORDS.test(q) || (await detectCar(q).catch(() => null))) return 'car';
+  return s;
+}
+
 export async function webSearch(query: string, mode: SearchMode = 'auto', scope?: SearchScope): Promise<WebSearchResponse> {
   const q = query.trim().slice(0, 200);
   if (!q) return { ...EMPTY, error: 'Axtarış mətni boşdur.' };
+  if (mode === 'person' || (mode === 'auto' && looksLikePerson(q))) return webSearchKeyed(q, mode, undefined);
+  const resolved = scope || (await resolveScope(q));
+  const data = await webSearchKeyed(q, mode, resolved);
+  return { ...data, scope: resolved };
+}
 
+async function webSearchKeyed(q: string, mode: SearchMode, scope?: SearchScope): Promise<WebSearchResponse> {
   // Keş açarına rejim və sahə də daxildir — eyni söz fərqli rejimdə fərqli nəticə verir.
-  const key = `${mode}|${scope || '-'}|${cacheKey(q)}`;
+  // "v2" — nəticə forması dəyişib (mağaza müqayisəsi); köhnə keş yazıları oxunmasın.
+  const key = `v2|${mode}|${scope || '-'}|${cacheKey(q)}`;
 
   // Artıq gedən axtarış varsa (təkrar sorğu / klientin yenidən soruşması) ona qoşul:
   // yekun 7 saniyəyə hazır olsa onu, olmasa ilkin nəticəni qaytar.
@@ -711,13 +733,70 @@ function dedupe(items: WebResult[]): WebResult[] {
 }
 
 // Sahə üzrə icazəli saytlar (istifadəçi seçimi) — nəticə yalnız bunlardan ola bilər.
-const SCOPE_SITES: Record<SearchScope, string[]> = {
-  car: ['turbo.az', 'tap.az'],
-  realestate: ['bina.az', 'tap.az'],
-  other: ['tap.az', 'lalafo.az'],
-};
+// Elan saytları reyestrdən gəlir (webSources.ts); mağazalar ayrıca yolla işlənir.
+const SCOPE_SITES = Object.fromEntries(
+  (Object.keys(SOURCES) as SearchScope[]).map((k) => [k, SOURCES[k].classifieds]),
+) as Record<SearchScope, string[]>;
 
+// Ucuzdan bahaya; qiyməti bilinməyənlər sonda (öz aralarında əvvəlki sıra qalır).
+function byPrice(items: WebResult[]): WebResult[] {
+  return items.map((r, i) => ({ r, i })).sort((a, b) => (sortValue(a.r) - sortValue(b.r)) || (a.i - b.i)).map((x) => x.r);
+}
+
+// MAĞAZA MÜQAYİSƏSİ: bütün uyğun təkliflərdən hər mağazanın ƏN UCUZ təklifi, ucuzdan bahaya.
+//  • sorğuda olmayan variant (pro / max / ultra ...) və aksesuar atılır — "iphone 17"
+//    üçün mağazalar eyni modelə görə müqayisə olunsun (heç bir əsas model tapılmasa
+//    variantlar qalır);
+//  • medianın 40%-dən ucuz təklif (qab, şüşə kimi süzgəcdən yayınanlar) atılır.
+export function pickStoreOffers(items: WebResult[], q: string, minPrice = 0): WebResult[] {
+  const tokens = queryTokens(q);
+  const priced = items.filter((r) => r.price != null && sortValue(r) >= minPrice && matchesQuery(r.title, tokens));
+  let pool = refineRelevance(priced, q, 1);
+  const vals = pool.map(sortValue).sort((a, b) => a - b);
+  if (vals.length >= 3) {
+    const median = vals[Math.floor(vals.length / 2)];
+    pool = pool.filter((r) => sortValue(r) >= median * 0.4);
+  }
+  const best = new Map<string, WebResult>();
+  for (const r of pool) {
+    const cur = best.get(r.site);
+    if (!cur || sortValue(r) < sortValue(cur)) best.set(r.site, r);
+  }
+  return byPrice([...best.values()]).map((r) => ({ ...r, sourceType: 'store' as const }));
+}
+
+// Məhsul axtarışı = mağaza müqayisəsi (sahənin mağazaları varsa) + elan saytları.
+// İkisi PARALEL gedir. Nəticə sırası: əvvəl mağazalar (ucuzdan bahaya, hər mağazadan
+// bir təklif), sonra elan saytları (ucuzdan bahaya).
 async function webSearchProducts(rawQ: string, useTavily: boolean, scope?: SearchScope, onPrelim?: OnPrelim): Promise<WebSearchResponse> {
+  const intent = parseIntent(rawQ, scope);
+  const q = intent.clean;
+  const stores = scope && useTavily ? SOURCES[scope].stores : [];
+  const storeJob: Promise<WebResult[]> = stores.length
+    ? tavilyStoreListings(q, stores)
+        .then((r) => applyIntent(r.results, intent))
+        .catch((e: any) => { console.error('[webSearch] mağazalar:', e?.message); return []; })
+    : Promise.resolve([]);
+  const [cls, storeItems] = await Promise.all([webSearchClassifieds(rawQ, useTavily, scope, onPrelim), storeJob]);
+  const classified = byPrice(cls.results).map((r) => ({ ...r, sourceType: 'classified' as const }));
+  if (!stores.length) return { ...cls, results: classified };
+
+  // İstinad qiyməti: elan saytlarındakı (əksəri işlənmiş) uyğun elanların medianı. Mağazada
+  // YENİ mal bunun yarısından ucuz ola bilməz — beləsi oyun diski, qab, aksesuardır
+  // ("playstation 5" → 49 ₼-lik oyun mağazanın "ən ucuz təklifi" kimi çıxırdı).
+  const refs = classified.map(sortValue).filter(Number.isFinite).sort((a, b) => a - b);
+  const minPrice = refs.length >= 3 ? refs[Math.floor(refs.length / 2)] * 0.5 : 0;
+  // AI hakimi (açar və balans varsa) — aksesuar / başqa model təkliflərini atır.
+  let pool = storeItems;
+  if (pool.length && aiRankEnabled()) pool = (await aiRankResults(q, pool.slice(0, 30))) || pool;
+  const offers = pickStoreOffers(pool, q, minPrice);
+  console.log('[webSearch] mağaza müqayisəsi —', q, '| təklif:', storeItems.length, '| min:', Math.round(minPrice), '|',
+    offers.map((o) => `${o.site}=${o.price}`).join(', ') || 'boş');
+  if (!offers.length) return { ...cls, results: classified };
+  return { ok: true, mode: 'product', summary: '', results: [...offers, ...classified] };
+}
+
+async function webSearchClassifieds(rawQ: string, useTavily: boolean, scope?: SearchScope, onPrelim?: OnPrelim): Promise<WebSearchResponse> {
   // Sorğudan süzgəcləri çıxar (qiymət həddi, otaq sayı, il, kirayə/satış). Saytlara
   // TƏMİZ sorğu gedir, nəticələr isə `fit` ilə süzülür.
   const intent = parseIntent(rawQ, scope);
@@ -958,8 +1037,9 @@ export function webSearchEnabled(): boolean {
 
 // Admin test — konkret axtarış motorunu (flag-dan asılı olmadan) sınaqdan keçirir.
 // Nəticəni birbaşa qaytarır ki, admin motorun işlədiyini gözlə görsün.
-export async function runWebSearchTest(engine: 'tavily' | 'claude' | 'person', q: string): Promise<WebSearchResponse> {
+export async function runWebSearchTest(engine: 'tavily' | 'claude' | 'person', q: string, scope?: SearchScope): Promise<WebSearchResponse> {
   if (engine === 'person') return webSearchPerson(q);
   if (engine === 'claude') return webSearchClaude(q);
-  return webSearchProducts(q, true);
+  const s = scope || (await resolveScope(q));
+  return { ...(await webSearchProducts(q, true, s)), scope: s };
 }

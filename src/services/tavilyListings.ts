@@ -9,7 +9,8 @@
 // `priceFromIndex: true` ilə işarələnir və kartda istifadəçiyə deyilir.
 
 import type { WebResult } from './webSearchAI';
-import { queryTokens, matchesQuery, type CarQuery } from './shopScrapers';
+import { queryTokens, matchesQuery, refineRelevance, fetchProductPage, type CarQuery } from './shopScrapers';
+import { SOURCES, SEARCH_PAGES, type SearchScope } from './webSources';
 
 const TAVILY_URL = 'https://api.tavily.com/search';
 
@@ -142,7 +143,7 @@ interface LivePage { active: boolean; title: string | null; price: number | null
 // turbo.az-ın AKTİV elanlarında da gizli pəncərədə olur — onlar göstərici deyil.
 const INACTIVE = /Satışdan çıxarılıb|satışdan çıxarılmışdır|Elan silinib|Elan deaktiv|Bu elan artıq aktiv deyil|Объявление (удалено|снято)|Elan tapılmadı|Stokda yoxdur|Mövcud deyil/i;
 
-function livePrice(raw: string, url: string): { price: number | null; currency: string } {
+export function livePrice(raw: string, url: string): { price: number | null; currency: string } {
   let text = raw.replace(/~~[^~\n]*~~/g, '');                 // üstündən xətt çəkilmiş köhnə qiymət
   // turbo.az: əsas qiymət "№ <id>" sətrindən ƏVVƏLdir; sonra oxşar elanların qiymətləri gəlir.
   if (/turbo\.az/.test(url)) {
@@ -178,7 +179,11 @@ function livePrice(raw: string, url: string): { price: number | null; currency: 
   // Əsas qiymət başlığa ("# ...") yaxındır; aşağıda oxşar məhsulların qiymətləri olur.
   // turbo.az-da artıq "№" sətrində kəsilib — pəncərə lazım deyil.
   const ti = lines.findIndex((l) => /^#\s/.test(l));
-  const win = ti >= 0 && !/turbo\.az/.test(url) ? lines.slice(Math.max(0, ti - 25), ti + 40) : lines;
+  let win = ti >= 0 && !/turbo\.az/.test(url) ? lines.slice(Math.max(0, ti - 25), ti + 40) : lines;
+  // "Oxşar məhsullar" bölməsindən sonrakı qiymətlər BAŞQA məhsullarındır (bytelecom.az-da
+  // stokda olmayan iPhone 17-yə oxşar məhsulun 3889 ₼ qiyməti oxunmuşdu).
+  const rel = win.findIndex((l, i) => i > Math.min(ti, 25) && /^[#*\s]*(Similar products|Related products|Oxşar məhsullar|Bənzər məhsullar|Oxşar elanlar|Digər məhsullar|Похожие товары|Tövsiyə olunan|Son baxılanlar|Bunlara da bax)/i.test(l));
+  if (ti >= 0 && rel > 0) win = win.slice(0, rel);
   const CUR = '(AZN|₼|\\$|USD|€|EUR)(?![A-Za-z])';
   // 1) Qalın yazılmış qiymət (mağazalarda əsas qiymət belədir: **1799.99 ₼**).
   const bold = win.join('\n').match(new RegExp(`\\*\\*\\s*(${NUM})\\s*${CUR}\\s*\\*\\*`, 'i'));
@@ -193,7 +198,11 @@ function livePrice(raw: string, url: string): { price: number | null; currency: 
     const m = line.match(re);
     if (m) {
       const price = parseNum(m[1]);
-      if (price != null) return { price, currency: curOf(m[2]) };
+      if (price == null) continue;
+      // Ardıcıl iki qiymət sətri = köhnə + endirimli (irshad.az: "2899.99 AZN" / "2499.99 AZN") — kiçiyi cari qiymətdir.
+      const next = win[win.indexOf(line) + 1]?.match(re);
+      const p2 = next ? parseNum(next[1]) : null;
+      return { price: p2 != null && p2 < price ? p2 : price, currency: curOf(m[2]) };
     }
   }
   return { price: null, currency: 'AZN' };
@@ -291,7 +300,13 @@ function cardPrice(text: string): { price: number | null; currency: string } {
     if (v != null) vals.push({ v, cur: /^(M|man)$/i.test(m[2]) ? 'AZN' : curOf(m[2]) });
     if (vals.length >= 2) break;                                               // yeni + köhnə qiymət
   }
-  if (!vals.length) return { price: null, currency: 'AZN' };
+  if (!vals.length) {
+    // Valyuta işarəsi olmayan kartlar (texnohome.az: "-600.00 / 3799.99 / 3199.99" ayrı
+    // sətirlərdə) — yalnız qəpikli rəqəmdən ibarət sətirlər; "-" ilə başlayan endirimdir.
+    const bare = t.split('\n').map((l) => l.trim()).filter((l) => /^\d{1,3}(?:[ ,]?\d{3})*\.\d{2}$/.test(l))
+      .map((l) => parseNum(l.replace(/[ ,]/g, ''))).filter((n): n is number => n != null);
+    return bare.length ? { price: Math.min(...bare.slice(0, 2)), currency: 'AZN' } : { price: null, currency: 'AZN' };
+  }
   const best = vals.reduce((a, b) => (b.v < a.v ? b : a));                    // köhnə qiymət həmişə böyükdür
   return { price: best.v, currency: best.cur };
 }
@@ -328,7 +343,9 @@ export function harvestCards(raw: string, pageUrl: string, tokens: string[], lim
       .find((m) => absUrl(m[2], pageUrl) === url)?.[1];
     // Başlıq "### [Ad](link)" formasındadırsa, link MƏHZ bu məhsula aparmalıdır —
     // əks halda kart sərhədi qarışıb (başqa məhsulun adı/qiyməti), kartı atırıq.
-    const hm = text.match(/#{2,6}\s*([^#\n]+?)\s*(?:\n|$)/)?.[1] || '';
+    // Yalnız qiymətdən ibarət başlıq ("#### 3 700 ₼" — taya.az) ad deyil, növbətisinə bax.
+    const hm = [...text.matchAll(/#{2,6}\s*([^#\n]+?)\s*(?:\n|$)/g)].map((m) => m[1])
+      .find((h) => !/^[\d\s.,]+(₼|AZN|M|man|\$|€)?$/i.test(h.trim())) || '';
     const hl = hm.match(/^\[([^\]]+)\]\(([^)\s]+)/);
     if (hl && absUrl(hl[2], pageUrl)?.replace(/\/+$/, '') !== url.replace(/\/+$/, '')) continue;
     const heading = hl ? hl[1] : hm;
@@ -361,16 +378,16 @@ export function harvestCards(raw: string, pageUrl: string, tokens: string[], lim
   return out;
 }
 
-async function categoryCards(pages: string[], tokens: string[]): Promise<WebResult[]> {
+async function categoryCards(pages: string[], tokens: string[], perPage = 6): Promise<WebResult[]> {
   const raw = await extractRaw(pages);
   const lists = pages.map((u) => {
     const p = raw.get(u);
-    return p ? harvestCards(p.raw, u, tokens) : [];
+    return p ? harvestCards(p.raw, u, tokens, perPage) : [];
   });
   console.log('[tavilyListings] kateqoriya səhifələri:', pages.length, '| açılan:', raw.size, '| kart:', lists.map((l) => l.length).join('/'));
   // Səhifələr arasında növbə ilə — bir mağaza bütün nəticələri tutmasın.
   const out: WebResult[] = [];
-  for (let i = 0; i < 6; i++) for (const l of lists) if (l[i]) out.push(l[i]);
+  for (let i = 0; i < perPage; i++) for (const l of lists) if (l[i]) out.push(l[i]);
   return out;
 }
 
@@ -447,18 +464,29 @@ const SHOP_DOMAINS = [
   'bakuelectronics.az', 'soliton.az', 'texnomart.az', 'optimal.az', 'trendyol.az',
 ];
 
-function isListingUrl(url: string): boolean {
+// `anyLang` — rus/ingilis səhifələri də keçsin (mağaza müqayisəsində hər saytdan onsuz da
+// BİR təklif seçilir; indeksdə bəzi mağazaların yalnız /en/ səhifəsi olur — qiymət eynidir).
+function isListingUrl(url: string, anyLang = false): boolean {
   try {
     const u = new URL(url);
     const host = u.hostname.replace(/^(www|ru|en)\./, '');
     const path = u.pathname.replace(/\/+$/, '');
-    if (u.search && /[?&](q|query|keywords|q%5B|p%5B)/i.test(u.search)) return false;
+    if (u.search && /[?&](q|query|keywords|search|name|page|p|q%5B|p%5B)=/i.test(u.search)) return false;
     // Dil versiyaları (eyni məhsulun rus/ingilis səhifəsi) — təkrar olmasın.
-    if (/^(ru|en)\./.test(u.hostname) || /^\/(ru|en)(\/|$)/.test(u.pathname) || /-(ru|en)$/.test(path)) return false;
+    if (!anyLang && (/^(ru|en)\./.test(u.hostname) || /^\/(ru|en)(\/|$)/.test(u.pathname) || /-(ru|en)$/.test(path))) return false;
     if (/\/(tags?|teq|etiket)\/|qiymetleri|qiymeti|qiymet(\/|$)|\/compare|\/(blog|xeberler|xeber|news|novosti|icmal|mehsul-icmali|meqale|meqaleler|articles?|review)\//i.test(path + '/')) return false;
     if (host === 'tap.az') return /^\/elanlar\/[^/]+\/[^/]+\/\d+$/.test(path);
     if (host === 'lalafo.az') return /\/ads\/.+-id-\d+$/.test(path);
     if (host === 'turbo.az') return /^\/autos\/\d+/.test(path);
+    if (host === 'ustalar.az') return /-\d+\.html$/.test(path);                    // /santexnik-ustasi-79051.html
+    if (host === 'taya.az') return /^\/(az|ru|en)\/[^/]+\/[^/]+\/\d+$/.test(path);  // /az/<bölmə>/<növ>/<id>
+    if (host === 'birmarket.az') return /\/product\/\d+-/.test(path);
+    if (host === 'texnohome.az' || host === 'bytelecom.az') return /\/product\/[^/]+$/.test(path);
+    if (host === 'irshad.az') return /\/(mehsullar|products)\/[^/]+$/.test(path);
+    if (host === 'smartelectronics.az') return /\/mehsullar\/[^/]+$/.test(path);
+    if (host === 'bakuelectronics.az') return /\/mehsul\/[^/]+$/.test(path);
+    if (host === 'soliton.az') return /\/\d{12,}-[^/]+\.html$/.test(path);
+    if (host === 'embawood.az') return /product_id=\d+/.test(u.search) || (path.split('/').filter(Boolean).length >= 2 && !/\/(index\.php)$/.test(path) && (path.split('/').pop() || '').split('-').length >= 2);
     // Mağazalar: rəqəmsal ID və ya uzun slug (məhsul səhifəsi).
     if (!path || /\/(search|axtaris|catalogsearch|category|categories|brand|brands|kateqoriya)(\/|$)/i.test(path)) return false;
     // Mağaza məhsul səhifəsi: son seqment ən azı 4 hissəli slug ("iphone-15-128-gb-blue");
@@ -473,8 +501,10 @@ function isListingUrl(url: string): boolean {
 //   car        → turbo.az/autos/<id>, tap.az «Avtomobillər»
 //   realestate → bina.az/items/<id>, tap.az «Daşınmaz əmlak»
 //   other      → tap.az, lalafo.az elanları
-export async function tavilyScopeListings(q: string, scope: 'car' | 'realestate' | 'other', onCandidates?: OnCandidates): Promise<{ results: WebResult[]; error?: string }> {
-  const domains = scope === 'car' ? ['turbo.az', 'tap.az'] : scope === 'realestate' ? ['bina.az', 'tap.az'] : ['tap.az', 'lalafo.az'];
+export async function tavilyScopeListings(q: string, scope: SearchScope, onCandidates?: OnCandidates): Promise<{ results: WebResult[]; error?: string }> {
+  const domains = SOURCES[scope].classifieds;
+  // Sahənin öz ixtisas saytı (ustalar.az, taya.az) — tap/lalafo-dan ayrıca soruşulur.
+  const special = domains.filter((d) => !['turbo.az', 'bina.az', 'tap.az', 'lalafo.az'].includes(d));
   // HƏR SAYT AYRICA soruşulur. Prod-da ölçülüb: iki sayt bir sorğuda olanda
   // indeks əsasən siyahı/axtarış səhifələri qaytarır (bina.az elanı 0–6, tap.az 0),
   // ayrı-ayrı soruşanda isə hər saytdan 10–18 konkret elan linki gəlir.
@@ -484,7 +514,11 @@ export async function tavilyScopeListings(q: string, scope: 'car' | 'realestate'
     : scope === 'realestate'
       // bina.az-da nəticə sorğudan çox asılıdır — iki variant, biri mütləq elan gətirir.
       ? [tavily(q, ['bina.az'], 20), tavily(`${q} satılır elan`, ['bina.az'], 20), tavily(q, ['tap.az'], 20)]
-      : [tavily(q, ['tap.az', 'lalafo.az'], 20), tavily(q, ['lalafo.az'], 20)];
+      : [tavily(q, ['tap.az', 'lalafo.az'], 20), tavily(q, ['lalafo.az'], 20),
+        ...special.filter((d) => !SEARCH_PAGES[d]).map((d) => tavily(q, [d], 20))];
+  // İxtisas saytının öz axtarış səhifəsi (taya.az) — canlı açılır, kartlar götürülür.
+  const pages = special.filter((d) => SEARCH_PAGES[d]).map((d) => SEARCH_PAGES[d](q));
+  const cardsJob = pages.length ? categoryCards(pages, queryTokens(q), 8) : Promise.resolve([] as WebResult[]);
   const lists = await Promise.all(jobs);
   if (lists.every((l) => !Array.isArray(l))) return { results: [], error: (lists[0] as { error: string }).error };
   const rows = lists.flatMap((l) => (Array.isArray(l) ? l : []));
@@ -523,7 +557,8 @@ export async function tavilyScopeListings(q: string, scope: 'car' | 'realestate'
   const cands: WebResult[] = [];
   for (let i = 0; cands.length < 12 && bySite.some((l) => i < l.length); i++) for (const l of bySite) if (l[i] && cands.length < 12) cands.push(l[i]);
   if (cands.length) onCandidates?.(cands);
-  return { results: cands.length ? await verifyLive(cands) : [] };
+  const [live, cards] = await Promise.all([cands.length ? verifyLive(cands) : Promise.resolve([] as WebResult[]), cardsJob]);
+  return { results: dedupe([...cards, ...live]) };
 }
 
 export async function tavilyProductListings(q: string, onCandidates?: OnCandidates): Promise<{ results: WebResult[]; error?: string }> {
@@ -579,4 +614,82 @@ export async function tavilyProductListings(q: string, onCandidates?: OnCandidat
     // Kateqoriya adları ("TV, audio və video"): rəqəmsiz + "və" — məhsul deyil.
     .filter((r) => !(/(^|\s)v[əe](\s|$)/i.test(r.title) && !/\d/.test(r.title)));
   return { results: dedupe(tidy) };
+}
+
+// ── MAĞAZA MÜQAYİSƏSİ ───────────────────────────────────────────────────────
+// "iphone 17" → hər mağazada bu məhsulun qiyməti. Addımlar:
+//   1) Namizədlər: hər mağaza indeksdə AYRICA soruşulur (bir sorğuda bir neçə sayt
+//      olanda nəticəni 1-2 sayt tutur və əsas model əvəzinə Pro/aksesuar gəlir).
+//      Öz axtarış səhifəsi olan mağazalar (SEARCH_PAGES) indeksdən soruşulmur —
+//      səhifə canlı açılır, kartlar oradan götürülür.
+//   2) Qiymət — üç pilləli, ən etibarlıdan başlayaraq:
+//        a) səhifə BİRBAŞA açılır (JSON-LD / meta qiymət) — sayt serverə icazə verirsə;
+//        b) Tavily Extract ilə canlı açılır;
+//        c) indeksdəki səhifə mətnindən (priceFromIndex — "saytda dəyişə bilər").
+//      kontakt.az / irshad.az-da qiymət JS ilə yüklənir və birbaşa sorğu bağlıdır —
+//      onlarda yalnız (c) işləyir, yəni indeksdə qiyməti olan səhifələr görünür.
+// Nəticə — qiymətli bütün uyğun təkliflər; hər saytdan ən ucuzunu seçib düzmək
+// çağıranın işidir (webSearchAI.pickStoreOffers).
+const LANG_RANK = (u: string) => (/^https?:\/\/ru\.|\/ru\/|-ru$/.test(u) ? 2 : /^https?:\/\/en\.|\/en\/|-en$/.test(u) ? 1 : 0);
+const PER_STORE = 2;          // hər mağazadan qiyməti yoxlanılan məhsul səhifəsi
+
+export async function tavilyStoreListings(q: string, stores: string[], onCandidates?: OnCandidates): Promise<{ results: WebResult[]; error?: string }> {
+  if (!stores.length) return { results: [] };
+  const tokens = queryTokens(q);
+  const pages = stores.filter((d) => SEARCH_PAGES[d]).map((d) => SEARCH_PAGES[d](q));
+  const cardsJob = pages.length ? categoryCards(pages, tokens, 12) : Promise.resolve([] as WebResult[]);
+  const indexed = stores.filter((d) => !SEARCH_PAGES[d]);
+  const lists = await Promise.all(indexed.map((d) => tavily(q, [d], 20)));
+  const error = lists.length && lists.every((l) => !Array.isArray(l)) ? (lists[0] as { error: string }).error : undefined;
+
+  const cands: WebResult[] = [];
+  lists.forEach((rows, li) => {
+    if (!Array.isArray(rows)) return;
+    const site = indexed[li];
+    const products: WebResult[] = [];
+    for (const r of rows) {
+      if (!r?.url || siteOf(r.url) !== site || !isListingUrl(r.url, true)) continue;   // api.kontakt.az, bloq, kateqoriya ...
+      let slug = '';
+      try { slug = decodeURIComponent(new URL(r.url).pathname).replace(/[-_/+.]+/g, ' '); } catch { continue; }
+      const res = { ...toResult(r, null), url: r.url };    // dil versiyası olduğu kimi qalsın
+      res.title = res.title.replace(/\s+[–|]\s+.*$/, '').replace(/\s+-\s+(qiym[əe]ti|price|Kontakt|Music Gallery|Soliton|Smart Electronics|Bytelecom|Baku Electronics|[İI]r[şs]ad).*$/i, '').trim() || res.title;
+      // Başlıq rusca/ingiliscə ola bilər — slug həmişə latın hərflidir.
+      if (!matchesQuery(res.title, tokens) && !matchesQuery(slug, tokens)) continue;
+      if (!matchesQuery(res.title, tokens)) res.title = slug.trim().split(' ').slice(-8).join(' ');
+      // İndeksdəki səhifə mətnindən qiymət (canlı açılmasa ehtiyat kimi qalır).
+      const idx = livePrice(String(r.raw_content || ''), r.url);
+      if (idx.price != null) { res.price = idx.price; res.currency = idx.currency; }
+      products.push(res);
+    }
+    // Variant / aksesuar süzgəci qiymət yoxlamasından ƏVVƏL — sorğu qab və şüşəyə getməsin.
+    // Əsas model varsa yalnız o; yoxdursa variantlar (yekunda ümumi süzgəc qərar verir).
+    const relevant = refineRelevance(dedupe(products), q, 1)
+      .sort((a, b) => (LANG_RANK(a.url) - LANG_RANK(b.url)) || ((a.price == null ? 1 : 0) - (b.price == null ? 1 : 0)));
+    cands.push(...relevant.slice(0, PER_STORE));
+  });
+  console.log('[tavilyListings] mağazalar:', q, '| indeks:', indexed.map((d, i) => `${d}=${Array.isArray(lists[i]) ? (lists[i] as TavilyRow[]).length : 'x'}`).join(' '),
+    '| namizəd:', cands.length, '| axtarış səhifəsi:', pages.length);
+  if (process.env.DEBUG_WEBSEARCH) console.log('[tavilyListings] DEBUG namizədlər:', cands.map((r) => `${r.price} ${r.url}`));
+  const priced = cands.filter((r) => r.price != null);
+  if (priced.length) onCandidates?.(priced);
+
+  // (a) birbaşa
+  const direct = await Promise.all(cands.map((r) => fetchProductPage(r.url).catch(() => null)));
+  const out: WebResult[] = [];
+  const need: WebResult[] = [];
+  cands.forEach((r, i) => {
+    const pg = direct[i];
+    if (pg && pg.price != null) {
+      const title = (pg.title || '').replace(/\s+[–|-]\s+.*$/, '').trim();
+      out.push({ ...r, title: title.length > 3 ? title.slice(0, 160) : r.title, price: pg.price, currency: pg.currency, image: pg.image || r.image, priceFromIndex: false });
+    } else need.push(r);
+  });
+  // (b) Tavily Extract → (c) indeks qiyməti (verifyLive açılmayanı indeks məlumatı ilə saxlayır)
+  const [viaExtract, cards] = await Promise.all([need.length ? verifyLive(need, need.length) : Promise.resolve([] as WebResult[]), cardsJob]);
+  console.log('[tavilyListings] mağaza qiymətləri — birbaşa:', out.length, '| extract/indeks:', viaExtract.filter((r) => r.price != null).length,
+    '| kart:', cards.length, '| qiymətsiz:', viaExtract.filter((r) => r.price == null).map((r) => r.site).join(',') || '-');
+  const tidy = [...out, ...viaExtract, ...cards]
+    .map((r) => ({ ...r, title: r.title.replace(new RegExp(`\\s*(${NUM})\\s*(₼|AZN|M)(?=\\s|\\d|$).*$`), '').trim() || r.title }))
+    .filter((r) => r.price != null && stores.includes(r.site));
+  return { results: dedupe(tidy), error: tidy.length ? undefined : error };
 }

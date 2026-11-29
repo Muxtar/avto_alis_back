@@ -39,7 +39,7 @@ function toNumber(raw: string, unit?: string): number | null {
   return n;
 }
 
-export function parseIntent(query: string, scope?: 'car' | 'realestate' | 'other'): SearchIntent {
+export function parseIntent(query: string, scope?: string): SearchIntent {
   let text = ' ' + query.replace(/\s+/g, ' ').trim() + ' ';
   const intent: SearchIntent = { clean: query.trim() };
 

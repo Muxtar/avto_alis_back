@@ -9,6 +9,7 @@ import { imageSearchLimiter, webSearchLimiter } from '../middleware/rateLimiter'
 import { searchWords } from '../services/searchTerms';
 import { allowImageHost } from './media';
 import { webSearch, webSearchEnabled, socialHandle, WebResult, type SearchMode, type SearchScope } from '../services/webSearchAI';
+import { isScope } from '../services/webSources';
 import { enrichProfiles, isApifyConfigured } from '../services/apifyProfiles';
 import { fetchPreviews, fallbackAvatar, probeProfiles, probeHandle, looksLikeHandle } from '../services/socialPreview';
 import { resolveFlag } from '../services/settings';
@@ -153,7 +154,9 @@ router.post('/search/web', webSearchLimiter, adminAuth, async (req: AuthRequest,
     // realestate → bina.az + tap.az əmlak, other → tap.az + lalafo.az.
     // Göndərilməyibsə köhnə davranış (sistem özü təyin edir).
     const rawScope = String(req.body?.scope || '').toLowerCase();
-    const scope: SearchScope | undefined = rawScope === 'car' || rawScope === 'realestate' || rawScope === 'other' ? rawScope : undefined;
+    // Yeni sahələr: electronics / services / agro / home (bax: services/webSources.ts).
+    // Göndərilməyibsə və ya 'auto'-dursa sahə sorğudan təyin olunur və cavabda qaytarılır.
+    const scope: SearchScope | undefined = isScope(rawScope) ? rawScope : undefined;
 
     const data = await webSearch(q, mode, mode === 'person' ? undefined : scope);
     // ŞƏXS rejimində motor xəta versə də dayanmırıq: birbaşa profil yoxlaması
@@ -265,7 +268,7 @@ router.post('/search/web', webSearchLimiter, adminAuth, async (req: AuthRequest,
         }
       } catch (e: any) { console.error('[search/web] product preview:', e?.message); }
     }
-    res.json({ success: true, mode: data.mode, summary: data.summary, results, engineError, refining: !!data.refining });
+    res.json({ success: true, mode: data.mode, summary: data.summary, results, engineError, refining: !!data.refining, scope: data.scope });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }

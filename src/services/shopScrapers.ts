@@ -527,14 +527,16 @@ async function searchGeneral(q: string, tokens: string[]): Promise<WebResult[]> 
 //   realestate → yalnız tap.az-ın «Daşınmaz əmlak» bölməsi (bina.az-ın açar sözlə
 //                axtarışı yoxdur — o, Tavily indeksindən gəlir: tavilyScopeListings)
 //   other      → yalnız tap.az + lalafo.az (maşın aşkarlaması işləmir)
-export type SearchScope = 'car' | 'realestate' | 'other';
+import type { SearchScope } from './webSources';
+export type { SearchScope };
 const TAP_CARS = 'elanlar/neqliyyat/avtomobiller';
 const TAP_REALTY = 'elanlar/dasinmaz-emlak';
 
 export async function searchScope(q: string, scope: SearchScope): Promise<{ results: WebResult[]; isCar: boolean; car?: CarQuery | null }> {
   const tokens = queryTokens(q);
   if (!tokens.length) return { results: [], isCar: scope === 'car' };
-  if (scope === 'other') return { results: await searchGeneral(q, tokens), isCar: false };
+  // Maşın və əmlakdan başqa bütün sahələrdə elan saytları eynidir: tap.az + lalafo.az.
+  if (scope !== 'car' && scope !== 'realestate') return { results: await searchGeneral(q, tokens), isCar: false };
   if (scope === 'car') {
     // Marka/model tanınırsa — mövcud dəqiq yol (turbo.az + tap.az avto).
     const known = await searchShops(q);
@@ -653,12 +655,14 @@ const VARIANT_WORDS = ['pro', 'max', 'plus', 'ultra', 'mini', 'fe', 'lite', 'air
 const PART_WORDS = ['ekran', 'ekrani', 'ekranlari', 'displey', 'batareya', 'batareyasi', 'korpus', 'qab', 'qabi', 'kabro', 'cexol', 'chexol', 'case',
   'suse', 'plyonka', 'temir', 'temiri', 'ehtiyat', 'hisse', 'hisseleri', 'adapter', 'kabel', 'sarj', 'sarjer', 'ucun', 'for', 'oyunlari',
   'disk', 'pult', 'joystick', 'dualsense', 'kreditle', 'alisi', 'alinir', 'aliram', 'icare', 'icaresi', 'kiraye', 'stiker', 'naklejka', 'qutu', 'qutusu', 'maket', 'oyuncaq',
+  'ortuk', 'ortuyu', 'qoruyucu', 'cover', 'protector', 'screen', 'glass', 'leather', 'cable', 'диск', 'игра', 'sukan', 'чехол', 'стекло', 'защитное', 'пленка', 'для',
   'oyunu', 'balans', 'artirilmasi', 'abuneliyi', 'abunelik', 'sehifesi', 'hesab', 'hesabi', 'kod', 'kodu', 'hediyye', 'gift', 'card', 'drive', 'gamepad', 'stend', 'stand', 'soyuducu'];
 
 export function refineRelevance(items: WebResult[], q: string, min = 5): WebResult[] {
   const qw = new Set(queryTokens(q));
   const words = (t: string) => fold(t).split(' ');
-  const hasForeign = (t: string, list: string[]) => words(t).some((w) => list.includes(w) && !qw.has(w));
+  // Şəkilçili forma da tutulur ("diski" → "disk", "oyunu" → "oyun" yox — "oyun konsolu" məhsuldur).
+  const hasForeign = (t: string, list: string[]) => words(t).some((w) => (list.includes(w) || list.includes(azStem(w))) && !qw.has(w) && !qw.has(azStem(w)));
   const noParts = items.filter((r) => !hasForeign(r.title, PART_WORDS));
   const strict = noParts.filter((r) => !hasForeign(r.title, VARIANT_WORDS));
   if (strict.length >= min) return strict;
