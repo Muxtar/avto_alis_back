@@ -10,7 +10,9 @@
 //
 // Siyahıdakı hər sayt yoxlanılıb (2026-11-29): domen işləyir və Tavily indeksində
 // konkret məhsul/elan səhifələri var. İşləməyən / indeksdə olmayanlar salınmayıb
-// (optimal.az, istore.az, zoomarket.az, usta.az, ustam.az — indeks boş qayıdır).
+// (optimal.az, zoomarket.az, usta.az, ustam.az, saloglu.az, maxi.az — indeks boş qayıdır;
+// auto.az, ev10.az, libraff.az, aptekonline.az, avtopro.az — qiymət oxunmur;
+// istore.az — satış yox, ALIŞ qiymətləridir; ucuztap.az — tap.az elanlarının surətidir).
 
 export type SearchScope = 'electronics' | 'car' | 'realestate' | 'services' | 'agro' | 'home' | 'other';
 
@@ -30,7 +32,7 @@ export const SOURCES: Record<SearchScope, ScopeSources> = {
     classifieds: ['tap.az', 'lalafo.az'],
   },
   // Maşın və daşınmaz əmlak — öz xüsusi axtarış yolları var (shopScrapers / tavilyScopeListings).
-  car: { stores: [], classifieds: ['turbo.az', 'tap.az'] },
+  car: { stores: [], classifieds: ['turbo.az', 'tap.az', 'autonet.az'] },
   realestate: { stores: [], classifieds: ['bina.az', 'tap.az'] },
   // Xidmətlər (usta, təmir, daşınma ...)
   services: { stores: [], classifieds: ['ustalar.az', 'tap.az', 'lalafo.az'] },
@@ -39,7 +41,9 @@ export const SOURCES: Record<SearchScope, ScopeSources> = {
   // Ev və mebel
   home: { stores: ['embawood.az', 'birmarket.az'], classifieds: ['tap.az', 'lalafo.az'] },
   // Qalan hər şey
-  other: { stores: ['birmarket.az'], classifieds: ['tap.az', 'lalafo.az'] },
+  // Ümumi mağazalar: bazar yeri, kitab, ərzaq/kosmetika. Hər mağaza ayrıca soruşulur —
+  // sorğuya aid malı olmayan mağaza sadəcə boş qayıdır.
+  other: { stores: ['birmarket.az', 'bazarstore.az', 'alinino.az', 'kitabevim.az', 'bakubookcenter.az'], classifieds: ['tap.az', 'lalafo.az'] },
 };
 
 const STORE_SET = new Set(Object.values(SOURCES).flatMap((s) => s.stores));

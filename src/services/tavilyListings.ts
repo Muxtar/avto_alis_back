@@ -68,7 +68,7 @@ function curOf(sym: string): string {
 function extractPrice(title: string, content: string): { price: number | null; currency: string } {
   const sources = [title, (content || '').split('\n').find((l) => l.trim()) || ''];
   for (const src of sources) {
-    const m = src.match(new RegExp(`(?:qiym[əe]ti|цена|:)\\s*(${NUM})\\s*(AZN|₼|\\$|USD|€|EUR)`, 'i'))
+    const m = src.match(new RegExp(`(?:qiym[əe]ti|цена|:|—)\\s*(${NUM})\\s*(AZN|₼|\\$|USD|€|EUR)`, 'i'))
       || (src === sources[1] ? src.match(new RegExp(`^\\s*(${NUM})\\s*(AZN|₼|\\$|USD|€|EUR)\\s*$`, 'i')) : null);
     if (m) {
       const price = parseNum(m[1]);
@@ -82,7 +82,7 @@ function extractPrice(title: string, content: string): { price: number | null; c
 // '"BMW X5 G05" air kit: 850 AZN — Bakı, Azərbaycan - Tap.Az' → '"BMW X5 G05" air kit'
 function cleanTitle(t: string): string {
   return t
-    .replace(/\s*-\s*(Turbo\.Az|Tap\.Az|lalafo\.az|Lalafo)\s*$/i, '')
+    .replace(/\s*-\s*(Turbo\.Az|Tap\.Az|lalafo\.az|Lalafo|AutoNet)\s*$/i, '')
     .replace(/\s+(Bakı|Baku|Sumqayıt|Gəncə|[A-ZÇƏĞİÖŞÜ][a-zçəğıöşü]+)\s+almaq\s*-\s*qiym[əe]ti.*$/i, '')
     .replace(/\s*-\s*qiym[əe]ti.*$/i, '')
     .replace(new RegExp(`:\\s*(?:${NUM})\\s*(?:AZN|₼|\\$|USD|€|EUR).*$`, 'i'), '')
@@ -426,8 +426,9 @@ export async function tavilyCarListings(car: CarQuery, onCandidates?: OnCandidat
   const name = car.classLetter
     ? `${car.makeName} ${car.classLetter.toUpperCase()}-Class`
     : `${car.makeName} ${car.modelIds.length === 1 ? car.modelName || '' : ''}`.trim();
-  const rows = await tavily(`${name} satılır`, ['turbo.az', 'tap.az'], 20);
-  if (!Array.isArray(rows)) return { results: [], error: rows.error };
+  const [main, extra] = await Promise.all([tavily(`${name} satılır`, ['turbo.az', 'tap.az'], 20), tavily(name, ['autonet.az'], 20)]);
+  if (!Array.isArray(main)) return { results: [], error: main.error };
+  const rows = [...main, ...(Array.isArray(extra) ? extra : [])];
 
   const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const wantSlug = car.classLetter ? null : slug(name);
@@ -437,8 +438,9 @@ export async function tavilyCarListings(car: CarQuery, onCandidates?: OnCandidat
     if (!r?.url) continue;
     const turbo = r.url.match(/^https?:\/\/(?:www\.)?turbo\.az\/autos\/\d+-([a-z0-9-]+)/i);
     const tapCar = /^https?:\/\/(?:www\.)?tap\.az\/elanlar\/neqliyyat\/avtomobiller\/\d+/i.test(r.url);
-    if (!turbo && !tapCar) continue;
-    const res = toResult(r, tapCar ? 'neqliyyat/avtomobiller' : 'turbo.az/autos');
+    const autonet = /^https?:\/\/(?:www\.)?autonet\.az\/avtomobil\/[a-z0-9-]+-\d+\/?$/i.test(r.url);
+    if (!turbo && !tapCar && !autonet) continue;
+    const res = toResult(r, tapCar ? 'neqliyyat/avtomobiller' : autonet ? 'autonet.az/avtomobil' : 'turbo.az/autos');
     if (turbo) {
       if (wantSlug && turbo[1] !== wantSlug) continue;                    // "bmw-x5-m" ≠ "bmw-x5"
       if (car.classLetter && !new RegExp(`-${car.classLetter}-?\\d{2,3}`, 'i').test(turbo[1])) continue;
@@ -510,7 +512,7 @@ export async function tavilyScopeListings(q: string, scope: SearchScope, onCandi
   // ayrı-ayrı soruşanda isə hər saytdan 10–18 konkret elan linki gəlir.
   const jobs: Promise<TavilyRow[] | { error: string }>[] = scope === 'car'
     // Maşında birgə sorğu turbo.az elanlarını yaxşı gətirir (ayrıca soruşanda 0 çıxdı).
-    ? [tavily(`${q} satılır`, ['turbo.az', 'tap.az'], 20), tavily(`${q} avtomobil`, ['tap.az'], 20)]
+    ? [tavily(`${q} satılır`, ['turbo.az', 'tap.az'], 20), tavily(`${q} avtomobil`, ['tap.az'], 20), tavily(q, ['autonet.az'], 20)]
     : scope === 'realestate'
       // bina.az-da nəticə sorğudan çox asılıdır — iki variant, biri mütləq elan gətirir.
       ? [tavily(q, ['bina.az'], 20), tavily(`${q} satılır elan`, ['bina.az'], 20), tavily(q, ['tap.az'], 20)]
@@ -533,7 +535,8 @@ export async function tavilyScopeListings(q: string, scope: SearchScope, onCandi
     if (scope === 'car') {
       const turbo = site === 'turbo.az' && /^\/autos\/\d+/.test(path);
       const tapCar = site === 'tap.az' && /^\/elanlar\/neqliyyat\/avtomobiller\/\d+$/.test(path);
-      if (!turbo && !tapCar) continue;
+      const autonet = site === 'autonet.az' && /^\/avtomobil\/[a-z0-9-]+-\d+$/.test(path);
+      if (!turbo && !tapCar && !autonet) continue;
       if (turbo) category = 'turbo.az/autos';
     } else if (scope === 'realestate') {
       const bina = site === 'bina.az' && /^\/items\/\d+$/.test(path);
