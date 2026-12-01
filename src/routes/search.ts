@@ -10,6 +10,7 @@ import { searchWords, matchesAllWords } from '../services/searchTerms';
 import { allowImageHost } from './media';
 import { webSearch, webSearchEnabled, socialHandle, WebResult, type SearchMode, type SearchScope } from '../services/webSearchAI';
 import { isScope } from '../services/webSources';
+import { correctQueryForWeb, suggestTerms } from '../services/searchVocab';
 import { enrichProfiles, isApifyConfigured } from '../services/apifyProfiles';
 import { fetchPreviews, fallbackAvatar, probeProfiles, probeHandle, looksLikeHandle } from '../services/socialPreview';
 import { resolveFlag } from '../services/settings';
@@ -126,6 +127,17 @@ async function attachSiteUsers(results: WebResult[]): Promise<WebResult[]> {
   }
 }
 
+// GET /api/search/suggest?q= — yazdıqca təklif (yazı səhvinə dözümlü).
+// «samsunq» → ["samsung"]; sayt elanlarındakı sözlər + məşhur markalar əsasında.
+router.get('/search/suggest', async (req: Request, res: Response) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    res.json({ success: true, terms: q.length >= 2 ? await suggestTerms(q) : [] });
+  } catch {
+    res.json({ success: true, terms: [] });
+  }
+});
+
 // POST /api/search/web — saytda nəticə tapılmayanda internetdən axtarır.
 // Claude-un web_search server aləti işlədilir. Auth + saatlıq limit var,
 // çünki hər sorğu real pula başa gəlir.
@@ -158,7 +170,10 @@ router.post('/search/web', webSearchLimiter, adminAuth, async (req: AuthRequest,
     // Göndərilməyibsə və ya 'auto'-dursa sahə sorğudan təyin olunur və cavabda qaytarılır.
     const scope: SearchScope | undefined = isScope(rawScope) ? rawScope : undefined;
 
-    const data = await webSearch(q, mode, mode === 'person' ? undefined : scope);
+    // Yazı səhvi («samsunq» → «samsung») — yalnız məhsul axtarışında, məşhur marka/mal
+    // siyahısına görə. Şəxs axtarışında ad/istifadəçi adı olduğu kimi qalır.
+    const correctedQuery = mode === 'person' ? null : correctQueryForWeb(q);
+    const data = await webSearch(correctedQuery || q, mode, mode === 'person' ? undefined : scope);
     // ŞƏXS rejimində motor xəta versə də dayanmırıq: birbaşa profil yoxlaması
     // (probe) motordan asılı deyil və çox vaxt nəticəni məhz o tapır.
     // Məhsul rejimində isə motorsuz edəcək bir şey yoxdur → 422.
@@ -268,7 +283,7 @@ router.post('/search/web', webSearchLimiter, adminAuth, async (req: AuthRequest,
         }
       } catch (e: any) { console.error('[search/web] product preview:', e?.message); }
     }
-    res.json({ success: true, mode: data.mode, summary: data.summary, results, engineError, refining: !!data.refining, scope: data.scope });
+    res.json({ success: true, mode: data.mode, summary: data.summary, results, engineError, refining: !!data.refining, scope: data.scope, correctedQuery });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }

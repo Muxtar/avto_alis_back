@@ -9,12 +9,49 @@ import { adminAuth, AuthRequest, verifyTokenUserId } from '../middleware/auth';
 import { purchasedListing, reviewStats } from '../services/reviewGating';
 import { normalizeGtin, isRestrictedGtin } from '../services/gtin';
 import { searchWords, wordStartConditions } from '../services/searchTerms';
+import { correctQuery } from '../services/searchVocab';
 import { pushAdmins } from '../services/live';
 import { canManageListing } from '../services/bizAccess';
 import { notifyStaffNewReview } from '../services/staffWork';
 
 const router = Router();
 const prisma = new PrismaClient();
+
+// Axtarış mətnindən Prisma şərtləri (hər söz üçün bir şərt + «əsas sahə» şərti).
+function searchClauses(text: string): Prisma.ListingWhereInput[] {
+  const out: Prisma.ListingWhereInput[] = [];
+  // Ümumi axtarış: məhsul/xidmət (başlıq, təsvir, KATEQORİYA, marka, model),
+  // satıcının adı, şirkət/obyekt adı, şəhər.
+  //
+  // Sorğu SÖZLƏRƏ bölünür və hər söz kökünə salınır (services/searchTerms):
+  // «kitablar» → «kitab», «uşaq kitabı» → «uşaq» + «kitab». Hər söz
+  // sahələrdən ən azı birində olmalıdır. Əvvəl bütöv sətir axtarılırdı:
+  // şəkilçili söz və ya söz sırası dəyişəndə elan TAPILMIRDI, kateqoriya
+  // isə ümumiyyətlə axtarılmırdı (saytda kitab var, «kitab» yazanda çıxmırdı).
+  const words = searchWords(text);
+  const terms = words.length ? words : [text.trim().toLowerCase()];
+  // Uyğunluq SÖZ BAŞLANĞICI ilədir (services/searchTerms.wordStartConditions) —
+  // «ev» artıq «developer»in içində tapılmır.
+  const inField = (field: string, w: string, rel?: string): Prisma.ListingWhereInput[] =>
+    wordStartConditions(w).map((c) => (rel ? { [rel]: { [field]: c } } : { [field]: c }) as Prisma.ListingWhereInput);
+  const primary = (w: string) => [...inField('title', w), ...inField('category', w), ...inField('brand', w), ...inField('model', w)];
+  for (const w of terms) {
+    out.push({
+      OR: [
+        ...primary(w),
+        ...inField('description', w),
+        ...inField('city', w),
+        ...inField('name', w, 'user'),
+        ...inField('name', w, 'business'),
+        ...inField('name', w, 'businessObject'),
+      ],
+    });
+  }
+  // Ən azı BİR söz elanın ÖZÜNDƏ olmalıdır (başlıq / kateqoriya / marka / model) —
+  // yalnız təsvirdə və ya satıcı adında keçən sözlərlə elan çıxmasın.
+  out.push({ OR: terms.flatMap(primary) });
+  return out;
+}
 
 // Get listings with filters
 router.get('/listings', async (req: Request, res: Response) => {
@@ -34,39 +71,14 @@ router.get('/listings', async (req: Request, res: Response) => {
       ],
     };
     // Axtarış ştrix-koddursa (8–14 rəqəm) — dəqiq barkod uyğunluğu.
+    let searchRange: [number, number] | null = null;   // axtarış şərtlərinin where.AND-dəki yeri
     const searchCode = search && /^\s*\d[\d\s-]{6,16}\d\s*$/.test(String(search)) ? normalizeGtin(String(search)) : null;
     if (searchCode) (where.AND as Prisma.ListingWhereInput[]).push({ barcode: searchCode });
     else if (search) {
-      // Ümumi axtarış: məhsul/xidmət (başlıq, təsvir, KATEQORİYA, marka, model),
-      // satıcının adı, şirkət/obyekt adı, şəhər.
-      //
-      // Sorğu SÖZLƏRƏ bölünür və hər söz kökünə salınır (services/searchTerms):
-      // «kitablar» → «kitab», «uşaq kitabı» → «uşaq» + «kitab». Hər söz
-      // sahələrdən ən azı birində olmalıdır. Əvvəl bütöv sətir axtarılırdı:
-      // şəkilçili söz və ya söz sırası dəyişəndə elan TAPILMIRDI, kateqoriya
-      // isə ümumiyyətlə axtarılmırdı (saytda kitab var, «kitab» yazanda çıxmırdı).
-      const words = searchWords(String(search));
-      const terms = words.length ? words : [String(search).trim().toLowerCase()];
-      // Uyğunluq SÖZ BAŞLANĞICI ilədir (services/searchTerms.wordStartConditions) —
-      // «ev» artıq «developer»in içində tapılmır.
-      const inField = (field: string, w: string, rel?: string): Prisma.ListingWhereInput[] =>
-        wordStartConditions(w).map((c) => (rel ? { [rel]: { [field]: c } } : { [field]: c }) as Prisma.ListingWhereInput);
-      const primary = (w: string) => [...inField('title', w), ...inField('category', w), ...inField('brand', w), ...inField('model', w)];
-      for (const w of terms) {
-        (where.AND as Prisma.ListingWhereInput[]).push({
-          OR: [
-            ...primary(w),
-            ...inField('description', w),
-            ...inField('city', w),
-            ...inField('name', w, 'user'),
-            ...inField('name', w, 'business'),
-            ...inField('name', w, 'businessObject'),
-          ],
-        });
-      }
-      // Ən azı BİR söz elanın ÖZÜNDƏ olmalıdır (başlıq / kateqoriya / marka / model) —
-      // yalnız təsvirdə və ya satıcı adında keçən sözlərlə elan çıxmasın.
-      (where.AND as Prisma.ListingWhereInput[]).push({ OR: terms.flatMap(primary) });
+      searchRange = [(where.AND as Prisma.ListingWhereInput[]).length, 0];
+      const clauses = searchClauses(String(search));
+      (where.AND as Prisma.ListingWhereInput[]).push(...clauses);
+      searchRange[1] = clauses.length;
     }
     // Əsas kateqoriya seçiləndə alt-kateqoriyaları da tut (prefix uyğunluğu).
     if (category) (where.AND as Prisma.ListingWhereInput[]).push({ category: { startsWith: category as string } });
@@ -138,7 +150,7 @@ router.get('/listings', async (req: Request, res: Response) => {
     // seçilmiş sıralama ilə. Satıcının öz elanları / obyekt səhifəsi də eyni qaydada.
     const orderBy: Prisma.ListingOrderByWithRelationInput[] = [{ isVip: 'desc' }, ...(sortMap[sort as string] || [{ createdAt: 'desc' }, { id: 'desc' }])];
 
-    const [listings, total] = await Promise.all([
+    const run = () => Promise.all([
       prisma.listing.findMany({
         where,
         include: {
@@ -155,6 +167,24 @@ router.get('/listings', async (req: Request, res: Response) => {
       }),
       prisma.listing.count({ where }),
     ]);
+    let [listings, total] = await run();
+
+    // Heç nə tapılmadısa — YAZI SƏHVİ ola bilər («samsunq» → «samsung»). Sorğu lüğətə
+    // görə düzəldilir və bir dəfə təkrar axtarılır; klientə `correctedQuery` qaytarılır
+    // ki, «samsung üçün nəticələr göstərilir» yaza bilsin.
+    let correctedQuery: string | null = null;
+    // Digər növdə (məhsul/xidmət) nəticə varsa söz düzgündür — düzəlişə ehtiyac yoxdur.
+    const elsewhere = searchRange && total === 0 && where.type
+      ? await prisma.listing.count({ where: { ...where, type: undefined } }) : 0;
+    if (searchRange && total === 0 && !elsewhere) {
+      const fixed = await correctQuery(String(search));
+      if (fixed) {
+        (where.AND as Prisma.ListingWhereInput[]).splice(searchRange[0], searchRange[1], ...searchClauses(fixed));
+        [listings, total] = await run();
+        if (total > 0) correctedQuery = fixed;
+      }
+    }
+
 
     // Axtarışda məhsul və xidmət AYRI göstərilir — klient hər növün sayını bilsin
     // (tab-larda say, məhsul yoxdursa xidmətə keçid). Yalnız ilk səhifədə hesablanır.
@@ -167,7 +197,7 @@ router.get('/listings', async (req: Request, res: Response) => {
       typeCounts = { PRODUCT: p, SERVICE: sv };
     }
 
-    res.json({ listings, total, page: parseInt(page as string), totalPages: Math.ceil(total / take), typeCounts });
+    res.json({ listings, total, page: parseInt(page as string), totalPages: Math.ceil(total / take), typeCounts, correctedQuery });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }
