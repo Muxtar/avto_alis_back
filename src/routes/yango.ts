@@ -9,6 +9,7 @@ import {
   isYangoConfigured, checkPrice, createClaim, acceptClaim, getClaimInfo,
   getPerformerPosition, getCancelInfo, cancelClaim, mapYangoStatus, YANGO_MAX_WEIGHT_KG, type Geo,
   getTrackingLinks, toE164, getPointsEta, getDriverPhone, YANGO_DEAD,
+  quoteYangoOptions, normYangoClass, yangoRequirements,
 } from '../services/yangoDelivery';
 
 const router = Router();
@@ -303,7 +304,7 @@ export async function dispatchOrderToYango(orderId: number): Promise<{ ok: boole
     return fail(`Alıcının telefon nömrəsi düzgün deyil: «${dstRaw}». Sifarişdəki əlaqə nömrəsi +994XXXXXXXXX formatında olmalıdır.`);
   }
 
-  // Yük limiti — 50 kq-dan ağır sifariş Yango ilə göndərilə bilməz.
+  // Yük limiti — ən böyük yük kuzovundan ağır sifariş Yango ilə göndərilə bilməz.
   const totalWeight = order.items.reduce((s, i) => s + i.quantity * ((i.listing as any)?.weightKg || 0), 0);
   if (totalWeight > YANGO_MAX_WEIGHT_KG) return fail(`Sifariş çəkisi ${totalWeight} kq — Yango limiti ${YANGO_MAX_WEIGHT_KG} kq`);
 
@@ -321,6 +322,9 @@ export async function dispatchOrderToYango(orderId: number): Promise<{ ok: boole
     destination: { fullname: order.address || 'Çatdırılma ünvanı', coordinates: [order.longitude, order.latitude] as Geo, contact: { name: order.buyer.name || 'Alıcı', phone: dstPhone } },
     items: order.items.map((i) => ({ title: i.title, quantity: i.quantity, costValue: i.price.toFixed(2), costCurrency: 'AZN', weightKg: (i.listing as any)?.weightKg || 1 })),
     emergencyContact: { name: srcName, phone: srcPhone },
+    // Alıcının checkout-da seçdiyi növ (piyada/velo/moto kuryer · maşın · yük maşını).
+    // Köhnə sifarişlərdə boşdur — onda YANGO_TAXI_CLASS (əvvəlki davranış) gedir.
+    requirements: normYangoClass((order as any).yangoClass) ? yangoRequirements(normYangoClass((order as any).yangoClass)!, totalWeight || 1) : undefined,
     comment: `tradixai sifariş #${order.id}`,
   });
   if (!claim.ok || !claim.data?.id) return fail(claim.error || 'Yango claim yaradıla bilmədi (kuryer tapılmadı ola bilər)');
@@ -373,9 +377,13 @@ router.post('/yango/quote', adminAuth, async (req: AuthRequest, res: Response) =
       pickup = await prisma.user.findUnique({ where: { id: sellerId }, select: { latitude: true, longitude: true } });
     }
     if (!pickup?.latitude || !pickup?.longitude) { res.json({ success: true, available: false, fee: 0, message: 'Satıcının/obyektin koordinatı yoxdur' }); return; }
-    const q = await checkPrice({ source: [pickup.longitude, pickup.latitude], destination: [lng, lat], weightKg: req.body.weight ? parseFloat(String(req.body.weight)) : 1 });
-    if (!q.ok || !q.data?.price) { res.json({ success: true, available: false, fee: 0, message: q.error }); return; }
-    res.json({ success: true, available: true, fee: parseFloat(String(q.data.price)), currency: q.data.currency_rules?.code || 'AZN', eta: q.data.eta });
+    // BÜTÜN uyğun növlərin qiyməti (ucuzdan bahaya) — alıcı özü seçir.
+    // `fee`/`eta` ən ucuz növündür: köhnə müştərilər (yalnız `fee` oxuyan) işləməyə davam edir.
+    const weight = req.body.weight ? parseFloat(String(req.body.weight)) || 0 : 0;
+    const q = await quoteYangoOptions({ source: [pickup.longitude, pickup.latitude], destination: [lng, lat], weightKg: weight });
+    if (!q.options.length) { res.json({ success: true, available: false, fee: 0, options: [], message: q.error }); return; }
+    const best = q.options[0];
+    res.json({ success: true, available: true, fee: best.fee, currency: best.currency, eta: best.eta, options: q.options });
   } catch (e: any) { res.status(400).json({ success: false, message: e.message }); }
 });
 

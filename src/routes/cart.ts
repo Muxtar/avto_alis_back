@@ -11,7 +11,7 @@ import { missingRequiredConsents } from '../services/legal';
 import { settleOrders } from './payment';
 import { recordSettlement, recordSettlementMany, sellerBalance } from '../services/settlement';
 import { markOrdersAwaitingConfirm, getDeliveryDeadlineHours } from '../services/orderExpiry';
-import { checkPrice as yangoCheckPrice, isYangoConfigured, YANGO_MAX_WEIGHT_KG, yangoDead } from '../services/yangoDelivery';
+import { pickYangoQuote, normYangoClass, isYangoConfigured, YANGO_MAX_WEIGHT_KG, yangoDead } from '../services/yangoDelivery';
 import { notifySellersNewOrder, notifyGroupShare } from '../services/orderNotify';
 import { notifyOrderStatus } from '../services/orderMessages';
 import { canManageOrderAsSeller, staffObjectIds } from '../services/bizAccess';
@@ -415,6 +415,7 @@ router.post('/shared-cart/:token/pay', guestPayLimiter, async (req: AuthRequest,
           deliveryType: sc.deliveryType === 'PICKUP' ? 'PICKUP' : 'DELIVERY',
           deliveryMethod: sc.deliveryType === 'PICKUP' ? null : (sc.deliveryMethod === 'SELF' ? 'SELF' : 'COURIER'),
           deliveryFee: fee,
+          yangoClass: v.yangoClassBySeller.get(sellerId) || null, // ən ucuz uyğun növ (haqq da onunla hesablanıb)
           address: sc.deliveryType === 'PICKUP' ? null : [sc.city, sc.address].filter(Boolean).join(', '),
           phone: sc.phone, latitude: sc.latitude, longitude: sc.longitude,
           note: sc.note || null,
@@ -666,6 +667,7 @@ router.post('/cart/checkout', requireType(BUYER_TYPES), async (req: AuthRequest,
       address, phone, note,
       deliveryType = 'DELIVERY',
       deliveryMethod = 'COURIER', // alıcının seçimi: COURIER (Yango) | SELF (satıcı özü)
+      yangoClass,            // Yango növü: courier | express | cargo (boşdursa ən ucuz uyğun)
       scheduledAt,
       paymentMethod = 'CASH',
       promoCode,
@@ -799,6 +801,7 @@ router.post('/cart/checkout', requireType(BUYER_TYPES), async (req: AuthRequest,
 
     // ── Çatdırılma seçiminin yoxlanması + Yango haqqının hesablanması (satıcı üzrə) ──
     const feeBySeller = new Map<number, number>();
+    const yangoClassBySeller = new Map<number, string>();
     if (deliveryType === 'DELIVERY') {
       // "Yalnız götürmə" məhsulunda çatdırılma yoxdur (Yango + satıcı çatdırması bağlı).
       const pickupOnlyItem = cart.items.find((i) => (i.listing as any).pickupOnly);
@@ -812,7 +815,7 @@ router.post('/cart/checkout', requireType(BUYER_TYPES), async (req: AuthRequest,
         if (buyerLat == null || buyerLng == null) { res.status(400).json({ success: false, message: 'Yango çatdırılması üçün xəritədən konum seçin' }); return; }
         const grp = new Map<number, typeof cart.items>();
         for (const it of cart.items) { const a = grp.get(it.listing.userId) || []; a.push(it); grp.set(it.listing.userId, a); }
-        // Yük limiti (50 kq) — hər satıcı (bir claim) üzrə çəki yoxlanır.
+        // Yük limiti — hər satıcı (bir claim) üzrə çəki yoxlanır.
         for (const [, items] of grp.entries()) {
           const w = items.reduce((s, i) => s + i.quantity * ((i.listing as any).weightKg || 0), 0);
           if (w > YANGO_MAX_WEIGHT_KG) {
@@ -828,9 +831,12 @@ router.post('/cart/checkout', requireType(BUYER_TYPES), async (req: AuthRequest,
             const withObj = items.find((i) => (i.listing as any).businessObjectId && objMap.get((i.listing as any).businessObjectId)?.latitude != null);
             const obj = withObj ? objMap.get((withObj.listing as any).businessObjectId) : null;
             if (obj && obj.latitude != null && obj.longitude != null) {
-              const weightKg = items.reduce((s, i) => s + i.quantity * ((i.listing as any).weightKg || 1), 0);
-              const q = await yangoCheckPrice({ source: [obj.longitude, obj.latitude], destination: [buyerLng, buyerLat], weightKg });
-              if (q.ok && q.data?.price) feeBySeller.set(sellerId, parseFloat(String(q.data.price)) || 0);
+              // Çəki limit yoxlanışı ilə eyni hesablanır (çəkisi yazılmayan məhsul 0 sayılır),
+              // yoxsa çəkisiz məhsullar "kuryer" növünü səbəbsiz bağlayardı.
+              const weightKg = items.reduce((s, i) => s + i.quantity * ((i.listing as any).weightKg || 0), 0);
+              // Alıcının seçdiyi növ bu satıcının yükünə uyğundursa o, yoxsa ən ucuz uyğun növ.
+              const q = await pickYangoQuote({ source: [obj.longitude, obj.latitude], destination: [buyerLng, buyerLat], weightKg, preferred: normYangoClass(yangoClass) });
+              if (q) { feeBySeller.set(sellerId, q.fee); yangoClassBySeller.set(sellerId, q.key); }
             }
           }
         }
@@ -1017,6 +1023,8 @@ router.post('/cart/checkout', requireType(BUYER_TYPES), async (req: AuthRequest,
             // Çatdırılma metodu alıcının seçimidir (COURIER=Yango | SELF=satıcı özü).
             deliveryMethod: deliveryType === 'PICKUP' ? null : dMethod,
             deliveryFee: sellerDeliveryFee,
+            // Yango növü (kuryer / maşın / yük maşını) — claim yaradılanda Yango-ya gedir.
+            yangoClass: deliveryType === 'DELIVERY' && dMethod === 'COURIER' ? (yangoClassBySeller.get(sellerId) || null) : null,
             buyerObjectId, // biznes adına alış (canBuy işçi)
             // Hər sifariş üçün unikal təhvil kodu.
             pickupCode: genPickupCode(),

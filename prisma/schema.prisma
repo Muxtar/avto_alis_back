@@ -784,6 +784,9 @@ model Order {
   // Sayğac hər yeni cəhddə artır, cəhd daxilində isə sabit qalır (təkrar
   // sorğu təhlükəsiz olsun).
   yangoAttempt        Int             @default(0)
+  // Alıcının seçdiyi Yango növü: courier (piyada/velo/moto kuryer) | express (maşın)
+  // | cargo (yük maşını). Boşdursa (köhnə sifariş) YANGO_TAXI_CLASS işlədilir.
+  yangoClass          String?
   scheduledAt         DateTime? // ileri tarihli siparis
   paymentMethod       PaymentMethod   @default(CASH)
   paymentStatus       PaymentStatus   @default(PENDING)

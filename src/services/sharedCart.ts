@@ -16,7 +16,7 @@ import { PrismaClient } from '@prisma/client';
 import { bestRulesForBuyer, applyProDiscounts } from './professionDiscount';
 import { unitPriceFor, type Tier } from './tierPricing';
 import { groupBuyEnabled } from './groupBuy';
-import { checkPrice as yangoCheckPrice, isYangoConfigured, YANGO_MAX_WEIGHT_KG } from './yangoDelivery';
+import { pickYangoQuote, isYangoConfigured, YANGO_MAX_WEIGHT_KG } from './yangoDelivery';
 import { programForListing, listingIncluded, eligibility, percentFor } from './referral';
 import crypto from 'crypto';
 
@@ -90,6 +90,7 @@ export async function validateSharedItems(items: SharedItemInput[], delivery: De
   }
 
   const feeBySeller = new Map<number, number>();
+  const yangoClassBySeller = new Map<number, string>();
   if (delivery && delivery.deliveryType === 'DELIVERY') {
     const pickupOnly = listings.find((l) => (l as any).pickupOnly);
     if (pickupOnly) return { ok: false as const, message: `«${pickupOnly.title}» yalnız mağazadan götürmə ilə satılır` };
@@ -107,9 +108,9 @@ export async function validateSharedItems(items: SharedItemInput[], delivery: De
           const objId = ls.find((l) => l.businessObjectId)?.businessObjectId;
           const obj = objId ? await prisma.businessObject.findUnique({ where: { id: objId }, select: { latitude: true, longitude: true } }) : null;
           if (obj?.latitude != null && obj.longitude != null) {
-            const weightKg = ls.reduce((s, l) => s + (lines.find((x) => x.listingId === l.id)?.quantity || 1) * ((l as any).weightKg || 1), 0);
-            const q = await yangoCheckPrice({ source: [obj.longitude, obj.latitude], destination: [delivery.longitude, delivery.latitude], weightKg }).catch(() => null);
-            if (q?.ok && q.data?.price) feeBySeller.set(sellerId, parseFloat(String(q.data.price)) || 0);
+            // Paylaşılan səbətdə növ seçilmir — çəkiyə uyğun ƏN UCUZ Yango növü götürülür.
+            const q = await pickYangoQuote({ source: [obj.longitude, obj.latitude], destination: [delivery.longitude, delivery.latitude], weightKg: w }).catch(() => null);
+            if (q) { feeBySeller.set(sellerId, q.fee); yangoClassBySeller.set(sellerId, q.key); }
           }
         }
       }
@@ -117,7 +118,7 @@ export async function validateSharedItems(items: SharedItemInput[], delivery: De
       return { ok: false as const, message: 'Çatdırılma üsulunu seçin' };
     }
   }
-  return { ok: true as const, lines, feeBySeller };
+  return { ok: true as const, lines, feeBySeller, yangoClassBySeller };
 }
 
 /**

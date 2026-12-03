@@ -18,8 +18,10 @@ export function isYangoConfigured(): boolean {
   return !!TOKEN;
 }
 
-// Yango yük limiti (kq). Bundan ağır sifarişlər kuryerlə göndərilə bilməz.
-export const YANGO_MAX_WEIGHT_KG = Number(process.env.YANGO_MAX_WEIGHT_KG || 50);
+// Yango yük limiti (kq). Bundan ağır sifarişlər Yango ilə göndərilə bilməz.
+// Əvvəl 50 kq idi (yalnız minik maşını). İndi yük maşını (cargo) da seçilə
+// bildiyi üçün tavan ən böyük yük kuzovunun (L) limitidir.
+export const YANGO_MAX_WEIGHT_KG = Number(process.env.YANGO_MAX_WEIGHT_KG || 1400);
 
 // Claim-in "ölü" (bir daha hərəkət etməyəcək) statusları. Belə sifariş üçün
 // yeni claim yaradıla bilər — satıcı kuryeri yenidən çağıra bilsin.
@@ -46,6 +48,45 @@ export function yangoDead(status?: string | null): boolean {
 // Hansının nə qiymət verdiyini admin → "Yango tarifləri" ekranından
 // CANLI müqayisə etmək olar — təxmin etməyə ehtiyac yoxdur.
 export const YANGO_TAXI_CLASS = process.env.YANGO_TAXI_CLASS || 'courier';
+
+/* ── ÇATDIRILMA NÖVÜ (alıcı seçir) ────────────────────────────────────────
+   Yango Express API nəqliyyatı YALNIZ `taxi_class` ilə ayırır. Bizim hesabda
+   Bakı üçün `/tariffs` üç sinif qaytarır (canlı yoxlanılıb):
+     courier — «kiçik əşya və sənədlər»: piyada / velosiped / moto / maşınlı
+               kuryer. Hansının gələcəyini YANGO ÖZÜ təyin edir — API-də
+               piyada/velo/moto üçün ayrıca parametr YOXDUR.
+     express — minik maşını («baqaja sığan hər şey»).
+     cargo   — yük maşını; `cargo_type` MƏCBURİdir: van (S) / lcv_m (M) / lcv_l (L).
+   Çəki limitləri Yango sənədindəndir (claims/create → items.weight).
+   `check-price` çəkini YOXLAMIR (30 kq üçün də courier qiyməti qaytarır),
+   ona görə limiti BİZ tətbiq edirik — əks halda kuryer yerində imtina edər.
+   Ölçü (uzunluq/en/hündürlük) elanlarda saxlanılmır, yalnız çəki yoxlanır. */
+export type YangoClass = 'courier' | 'express' | 'cargo';
+export const YANGO_CLASSES: YangoClass[] = ['courier', 'express', 'cargo'];
+export const YANGO_CLASS_MAX_KG: Record<YangoClass, number> = { courier: 10, express: 20, cargo: 1400 };
+const CARGO_TYPES: { type: 'van' | 'lcv_m' | 'lcv_l'; maxKg: number }[] = [
+  { type: 'van', maxKg: 300 }, { type: 'lcv_m', maxKg: 700 }, { type: 'lcv_l', maxKg: 1400 },
+];
+
+export function normYangoClass(v: unknown): YangoClass | null {
+  const s = String(v || '').toLowerCase();
+  return (YANGO_CLASSES as string[]).includes(s) ? (s as YangoClass) : null;
+}
+
+/** Çəkiyə uyğun ən kiçik yük kuzovu. */
+export function cargoTypeFor(weightKg: number) {
+  return (CARGO_TYPES.find((c) => weightKg <= c.maxKg) || CARGO_TYPES[CARGO_TYPES.length - 1]).type;
+}
+
+/** Bu çəki üçün mümkün növlər. Çəki bilinmirsə (0) hamısı mümkündür. */
+export function eligibleYangoClasses(weightKg: number): YangoClass[] {
+  return YANGO_CLASSES.filter((c) => weightKg <= YANGO_CLASS_MAX_KG[c]);
+}
+
+/** Yango-ya gedən `requirements` / `client_requirements` obyekti. */
+export function yangoRequirements(cls: YangoClass, weightKg: number): Record<string, unknown> {
+  return cls === 'cargo' ? { taxi_class: 'cargo', cargo_type: cargoTypeFor(weightKg) } : { taxi_class: cls };
+}
 
 // KURYER HEÇ BİR NÖQTƏDƏ KOD İSTƏMİR (skip_confirmation: true).
 //
@@ -153,6 +194,8 @@ async function yreq<T = any>(
 // Qiymət təxmini (claim yaratmadan). "check-price" — Rusiyadan kənar ölkələr üçün.
 export async function checkPrice(params: {
   source: Geo; destination: Geo; weightKg?: number; taxiClass?: string;
+  /** Alıcının seçdiyi növ — verilərsə `taxiClass`-dan üstündür (cargo_type da əlavə olunur). */
+  yangoClass?: YangoClass | null;
 }) {
   const body = {
     route_points: [
@@ -162,9 +205,48 @@ export async function checkPrice(params: {
     items: [
       { size: { length: 0.2, width: 0.2, height: 0.2 }, weight: params.weightKg || 1, quantity: 1, pickup_point: 1, dropoff_point: 2 },
     ],
-    requirements: { taxi_class: params.taxiClass || YANGO_TAXI_CLASS },
+    requirements: params.yangoClass
+      ? yangoRequirements(params.yangoClass, params.weightKg || 1)
+      : { taxi_class: params.taxiClass || YANGO_TAXI_CLASS },
   };
   return yreq('/check-price', { body });
+}
+
+export interface YangoOption { key: YangoClass; fee: number; currency: string; eta: number | null; cargoType?: string }
+
+/** Çəkiyə uyğun BÜTÜN növlərin qiyməti (paralel check-price), ucuzdan bahaya.
+    Yango qiymət vermədiyi növ (zonada yoxdur və s.) siyahıya düşmür. */
+export async function quoteYangoOptions(params: { source: Geo; destination: Geo; weightKg?: number }): Promise<{ options: YangoOption[]; error?: string }> {
+  const w = params.weightKg || 0;
+  const classes = eligibleYangoClasses(w);
+  if (!classes.length) return { options: [], error: `Çəki ${w} kq — Yango limiti ${YANGO_MAX_WEIGHT_KG} kq` };
+  const rs = await Promise.all(classes.map((c) => checkPrice({ ...params, yangoClass: c }).catch(() => null)));
+  const options: YangoOption[] = [];
+  let error: string | undefined;
+  rs.forEach((r, i) => {
+    const fee = r?.ok && r.data?.price ? parseFloat(String(r.data.price)) : NaN;
+    if (!Number.isFinite(fee) || fee <= 0) { error = error || r?.error; return; }
+    const key = classes[i];
+    options.push({
+      key, fee: Math.round(fee * 100) / 100, currency: r!.data.currency_rules?.code || 'AZN',
+      eta: typeof r!.data.eta === 'number' ? Math.round(r!.data.eta) : null,
+      ...(key === 'cargo' ? { cargoType: cargoTypeFor(w || 1) } : {}),
+    });
+  });
+  options.sort((a, b) => a.fee - b.fee);
+  return { options, error: options.length ? undefined : error };
+}
+
+/** Sifariş üçün növ + haqq: alıcının seçimi uyğundursa o, yoxsa ən ucuz uyğun növ. */
+export async function pickYangoQuote(params: { source: Geo; destination: Geo; weightKg?: number; preferred?: YangoClass | null }): Promise<{ key: YangoClass; fee: number } | null> {
+  const w = params.weightKg || 0;
+  if (params.preferred && eligibleYangoClasses(w).includes(params.preferred)) {
+    const r = await checkPrice({ ...params, yangoClass: params.preferred }).catch(() => null);
+    const fee = r?.ok && r.data?.price ? parseFloat(String(r.data.price)) : NaN;
+    if (Number.isFinite(fee) && fee > 0) return { key: params.preferred, fee };
+  }
+  const { options } = await quoteYangoOptions(params);
+  return options[0] ? { key: options[0].key, fee: options[0].fee } : null;
 }
 
 // Claim (sifariş) yarat.
@@ -175,6 +257,8 @@ export async function createClaim(params: {
   items: YangoItem[];
   emergencyContact: YangoContact;
   taxiClass?: string;
+  /** Alıcının seçdiyi növdən qurulmuş tələblər (yangoRequirements) — verilərsə üstündür. */
+  requirements?: Record<string, unknown>;
   comment?: string;
 }) {
   const body: any = {
@@ -208,7 +292,7 @@ export async function createClaim(params: {
       pickup_point: 1,
       droppof_point: 2, // Yango API-də sahə adı belə yazılıb (sic)
     })),
-    client_requirements: { taxi_class: params.taxiClass || YANGO_TAXI_CLASS },
+    client_requirements: params.requirements || { taxi_class: params.taxiClass || YANGO_TAXI_CLASS },
     emergency_contact: params.emergencyContact,
   };
   if (params.comment) body.comment = params.comment;
