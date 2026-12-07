@@ -21,7 +21,15 @@ const prisma = new PrismaClient();
 const MIN = 60 * 1000;
 const H = 60 * MIN;
 
-export const TENDER_DURATIONS = [1, 4, 24];           // saat
+// Müddəti sorğu sahibi ÖZÜ təyin edir (dəqiqə ilə): 10 dəqiqədən 7 günə qədər.
+export const TENDER_MIN_MINUTES = 10;
+export const TENDER_MAX_MINUTES = 7 * 24 * 60;
+export const TENDER_DEFAULT_MINUTES = 4 * 60;
+/** «90» → «1 saat 30 dəq», «2880» → «2 gün». */
+export function durationLabel(min: number): string {
+  const d = Math.floor(min / 1440), h = Math.floor((min % 1440) / 60), m = min % 60;
+  return [d ? `${d} gün` : '', h ? `${h} saat` : '', m ? `${m} dəq` : ''].filter(Boolean).join(' ') || '0 dəq';
+}
 export const TENDER_MAX_OPEN = 5;                     // bir istifadəçinin eyni anda açıq sorğu sayı
 export const TENDER_SNIPE_MINUTES = 5;                // son N dəqiqədə təklif gəlsə vaxt uzanır
 export const TENDER_MAX_EXTENSIONS = 12;
@@ -71,7 +79,7 @@ export async function findTargets(t: { kind: string; category: string; city: str
 
 export async function createTender(ownerId: number, d: {
   kind: TenderKind; title: string; category: string; condition: string; details?: string | null;
-  quantity: number; city: string; askPrice?: number | null; images?: string[]; durationHours: number;
+  quantity: number; city: string; askPrice?: number | null; images?: string[]; durationMinutes: number;
 }) {
   const open = await prisma.tender.count({ where: { ownerId, status: 'OPEN' } });
   if (open >= TENDER_MAX_OPEN) throw new Error(`Eyni anda ən çox ${TENDER_MAX_OPEN} açıq sorğunuz ola bilər`);
@@ -79,7 +87,8 @@ export async function createTender(ownerId: number, d: {
     data: {
       kind: d.kind, ownerId, title: d.title, category: d.category, condition: d.condition, details: d.details || null,
       quantity: d.quantity, city: d.city, askPrice: d.askPrice ?? null, images: d.images || [],
-      durationHours: d.durationHours, endsAt: new Date(Date.now() + d.durationHours * H),
+      // `durationHours` köhnə sahədir (tam saat) — dəqiq müddət endsAt-dadır.
+      durationHours: Math.max(1, Math.round(d.durationMinutes / 60)), endsAt: new Date(Date.now() + d.durationMinutes * MIN),
     },
   });
   const targets = await findTargets(tender);
@@ -87,8 +96,8 @@ export async function createTender(ownerId: number, d: {
     await prisma.tenderTarget.createMany({ data: targets.map((userId) => ({ tenderId: tender.id, userId })), skipDuplicates: true });
     const title = d.kind === 'BUY' ? `Yeni alış sorğusu: «${d.title}»` : `Satışda: «${d.title}»`;
     const body = d.kind === 'BUY'
-      ? `${d.city} · ${d.quantity} ədəd. Qiymət təklifinizi ${d.durationHours} saat ərzində verin — ən ucuz təklif qazanır.`
-      : `${d.city} · başlanğıc qiymət ${d.askPrice} ₼. ${d.durationHours} saat ərzində təklif verin — ən yüksək təklif qazanır.`;
+      ? `${d.city} · ${d.quantity} ədəd. Qiymət təklifinizi ${durationLabel(d.durationMinutes)} ərzində verin — ən ucuz təklif qazanır.`
+      : `${d.city} · başlanğıc qiymət ${d.askPrice} ₼. ${durationLabel(d.durationMinutes)} ərzində təklif verin — ən yüksək təklif qazanır.`;
     await prisma.notification.createMany({ data: targets.map((userId) => ({ userId, type: 'INQUIRY', title, body, link: `/sorgu/${tender.id}` })) }).catch(() => {});
     pushLive(targets, { kind: 'notification', toast: title, tone: 'info' });
   }

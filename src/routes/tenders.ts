@@ -12,7 +12,7 @@ import { inquiryLimiter } from '../middleware/rateLimiter';
 import { publicListingWhere } from '../services/listingVisibility';
 import {
   createTender, placeBid, awardTender, settleDueTenders, rankBids,
-  TENDER_DURATIONS, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, type TenderKind,
+  TENDER_MIN_MINUTES, TENDER_MAX_MINUTES, TENDER_DEFAULT_MINUTES, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, type TenderKind,
 } from '../services/tender';
 
 const router = Router();
@@ -55,7 +55,12 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     if (!CONDITIONS.includes(condition)) condition = 'ANY';
     if (kind === 'SELL' && condition === 'ANY') condition = 'USED';
     const quantity = Math.min(999, Math.max(1, parseInt(String(b.quantity || '1')) || 1));
-    const durationHours = TENDER_DURATIONS.includes(Number(b.durationHours)) ? Number(b.durationHours) : 4;
+    // Müddəti sahib özü təyin edir (dəqiqə). Köhnə klient `durationHours` göndərə bilər.
+    const rawMin = b.durationMinutes !== undefined && b.durationMinutes !== '' ? Number(b.durationMinutes) : b.durationHours ? Number(b.durationHours) * 60 : TENDER_DEFAULT_MINUTES;
+    if (!Number.isFinite(rawMin) || rawMin < TENDER_MIN_MINUTES || rawMin > TENDER_MAX_MINUTES) {
+      res.status(400).json({ success: false, message: `Müddət ${TENDER_MIN_MINUTES} dəqiqədən 7 günə qədər ola bilər` }); return;
+    }
+    const durationMinutes = Math.round(rawMin);
     const ask = b.askPrice !== undefined && b.askPrice !== '' ? Number(b.askPrice) : null;
     if (title.length < 3) { res.status(400).json({ success: false, message: 'Məhsulun adını yazın (ən azı 3 simvol)' }); return; }
     if (!category) { res.status(400).json({ success: false, message: 'Kateqoriyanı seçin' }); return; }
@@ -65,7 +70,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     const files = (req.files as Express.Multer.File[]) || [];
     const { tender, targetCount } = await createTender(req.adminId!, {
       kind, title, category, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
-      quantity, city, askPrice: ask, images: kind === 'SELL' ? files.map((f) => f.filename) : [], durationHours,
+      quantity, city, askPrice: ask, images: kind === 'SELL' ? files.map((f) => f.filename) : [], durationMinutes,
     });
     res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
   } catch (e: any) {
