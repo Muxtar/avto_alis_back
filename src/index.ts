@@ -27,6 +27,8 @@ import groupRoutes from './routes/groups';
 import cartRoutes from './routes/cart';
 import courierRoutes from './routes/courier';
 import inquiryRoutes from './routes/inquiry';
+import tenderRoutes from './routes/tenders';
+import { startTenderJob } from './services/tender';
 import favoritesRoutes from './routes/favorites';
 import addressesRoutes from './routes/addresses';
 import promoRoutes from './routes/promo';
@@ -135,6 +137,7 @@ app.use('/api', groupRoutes);
 app.use('/api', cartRoutes);
 app.use('/api', courierRoutes);
 app.use('/api', inquiryRoutes);
+app.use('/api', tenderRoutes);   // sorğu / təklif (əsas axın)
 app.use('/api', favoritesRoutes);
 app.use('/api', addressesRoutes);
 app.use('/api', promoRoutes);
@@ -346,7 +349,7 @@ server.listen(PORT, () => {
   // Keçid iş başlamazdan ƏVVƏL bitməlidir (iş stoku sinxronlaşdırır).
   migrateStockModelV2()
     .then(() => migrateReferralPrograms().catch((e) => console.error('[startup] referal keçidi:', e?.message)))
-    .finally(() => startOrderExpiryJob());   // satıcı təsdiqi timeout → avtomatik refund
+    .finally(() => { startOrderExpiryJob(); startTenderJob(); });   // satıcı təsdiqi timeout → avtomatik refund
   startYangoWatcher();     // Yango statusu + kuryer kodları (səhifə açıq olmasa da)
   seedLegalDocuments();    // hüquqi sənədlər bazada yoxdursa yazılsın
 });

@@ -282,6 +282,12 @@ model User {
   @@index([type])
   @@index([createdAt])
   @@index([city])
+  // ── SORĞU / TƏKLİF (tender) ──
+  tenders             Tender[]
+  tenderBids          TenderBid[]
+  tenderTargets       TenderTarget[]
+  // «Alış pəncərəsi»: bu kateqoriyalarda satış sorğularını (fərdi şəxs mal satır) qəbul edir.
+  tenderBuyCategories String[]       @default([])
 }
 
 model Vehicle {
@@ -2303,4 +2309,74 @@ model PhoneOptOut {
   phoneKey  String   @id // son 9 rəqəm
   note      String?
   createdAt DateTime @default(now())
+}
+
+// ── SORĞU / TƏKLİF (tender) ──────────────────────────────────────────────────
+// Saytın əsas axını. İki növ:
+//   BUY  — alıcı «iPhone 17 Pro Max almaq istəyirəm» yazır; həmin şəhərdəki uyğun
+//          satıcılar qiymət verir; vaxt bitəndə ƏN UCUZ təklif qazanır.
+//   SELL — şəxs öz malını satışa çıxarır (başlanğıc qiymətlə); «alış pəncərəsi» açıq
+//          olan mağazalar və digər alıcılar qiymət verir; ƏN BAHA təklif qazanır.
+// Tərəflər bir-birinin telefon nömrəsini GÖRMÜR; rəqib təkliflər anonim göstərilir.
+model Tender {
+  id            Int            @id @default(autoincrement())
+  kind          String // BUY | SELL
+  ownerId       Int
+  title         String
+  category      String // əsas kateqoriya adı
+  condition     String         @default("ANY") // NEW | USED | ANY
+  details       String?
+  quantity      Int            @default(1)
+  city          String
+  askPrice      Float? // BUY: maksimum büdcə (istəyə bağlı) · SELL: başlanğıc (minimum) qiymət
+  images        String[]       @default([])
+  durationHours Int            @default(4)
+  endsAt        DateTime
+  extendedCount Int            @default(0) // son dəqiqə uzadılmalarının sayı
+  // OPEN → AWARDED (qalib var, alış gözlənilir) → COMPLETED
+  //      → EXPIRED (təklif gəlmədi) · CANCELLED (sahibi ləğv etdi) · FAILED (alış baş tutmadı)
+  status        String         @default("OPEN")
+  winnerBidId   Int?
+  payDeadline   DateTime?
+  priceOfferId  Int? // onlayn alış pəncərəsi (PriceOffer) — qalib təklif elana bağlıdırsa
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  owner         User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  bids          TenderBid[]
+  targets       TenderTarget[]
+
+  @@index([status, endsAt])
+  @@index([ownerId, createdAt])
+  @@index([kind, status, city])
+}
+
+model TenderBid {
+  id        Int      @id @default(autoincrement())
+  tenderId  Int
+  bidderId  Int
+  price     Float
+  message   String?
+  listingId Int? // BUY: satıcının öz elanı — varsa alış saytda onlayn tamamlanır
+  status    String   @default("ACTIVE") // ACTIVE | WITHDRAWN | WON | LOST
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  tender    Tender   @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+  bidder    User     @relation(fields: [bidderId], references: [id], onDelete: Cascade)
+
+  @@unique([tenderId, bidderId])
+  @@index([bidderId, status])
+}
+
+// Sorğunun kimə göndərildiyi (bildiriş + «gələn sorğular» siyahısı).
+model TenderTarget {
+  id        Int      @id @default(autoincrement())
+  tenderId  Int
+  userId    Int
+  seen      Boolean  @default(false)
+  createdAt DateTime @default(now())
+  tender    Tender   @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenderId, userId])
+  @@index([userId, seen])
 }
