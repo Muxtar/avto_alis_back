@@ -42,33 +42,12 @@ export const FLAGS: FlagDef[] = [
     description: 'Deaktiv edilsə yeni istifadəçilər qeydiyyatdan keçə bilməz (mövcud istifadəçilər giriş edə bilər).',
     default: true,
   },
-  {
-    key: 'internet_search',
-    section: 'ai',
-    label: 'İnternet axtarışı — ƏSAS açar',
-    description: 'Bütün internet axtarışının master açarı. Deaktiv edilsə heç bir internet nəticəsi göstərilmir (aşağıdakı motorlardan asılı olmayaraq). İstifadə: başlıqdakı axtarış çubuğu.',
-    default: true,
-  },
   // ── Süni intellekt motorları — hər biri ayrıca söndürülə bilər ──
-  {
-    key: 'ai_websearch_tavily',
-    section: 'ai',
-    label: 'İnternet axtarışı — Tavily motoru',
-    description: 'Məhsul axtarışının ƏSAS motoru (Tavily). Deaktiv edilsə məhsul üçün internet axtarışı Claude ehtiyat motoruna keçir (o da deaktivdirsə heç nə). İstifadə: başlıqdakı axtarış — məhsul.',
-    default: true,
-  },
-  {
-    key: 'ai_websearch_claude',
-    section: 'ai',
-    label: 'İnternet axtarışı — Claude ehtiyat motoru',
-    description: 'Tavily olmadıqda/deaktiv olduqda işə düşən ehtiyat motor (Claude web_search). Deaktiv edilsə ehtiyat motor işləmir. İstifadə: başlıqdakı axtarış — məhsul.',
-    default: true,
-  },
   {
     key: 'ai_person_search',
     section: 'ai',
     label: 'Şəxs axtarışı (sosial media)',
-    description: 'Ad-soyad yazılanda həmin şəxsin açıq sosial media hesablarını tapır (Tavily). Deaktiv edilsə şəxs axtarışı işləmir. İstifadə: başlıqdakı axtarış — ad-soyad.',
+    description: 'Ad-soyad yazılanda həmin şəxsin açıq sosial media hesablarını tapır (Tavily). Deaktiv edilsə şəxs axtarışı işləmir. İstifadə: çatdakı şəxs axtarışı.',
     default: true,
   },
   {

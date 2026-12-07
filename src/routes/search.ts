@@ -10,7 +10,7 @@ import { searchWords, matchesAllWords } from '../services/searchTerms';
 import { allowImageHost } from './media';
 import { webSearch, webSearchEnabled, socialHandle, WebResult, type SearchMode, type SearchScope } from '../services/webSearchAI';
 import { isScope } from '../services/webSources';
-import { correctQueryForWeb, suggestTerms } from '../services/searchVocab';
+import { suggestTerms } from '../services/searchVocab';
 import { enrichProfiles, isApifyConfigured } from '../services/apifyProfiles';
 import { fetchPreviews, fallbackAvatar, probeProfiles, probeHandle, looksLikeHandle } from '../services/socialPreview';
 import { resolveFlag } from '../services/settings';
@@ -143,9 +143,11 @@ router.get('/search/suggest', async (req: Request, res: Response) => {
 // çünki hər sorğu real pula başa gəlir.
 router.post('/search/web', webSearchLimiter, adminAuth, async (req: AuthRequest, res: Response) => {
   try {
-    // Admin `internet_search` flag-ı deaktivdirsə internet axtarışı bağlıdır.
-    if (!(await resolveFlag('internet_search'))) {
-      res.status(503).json({ success: false, message: 'İnternet axtarışı deaktiv edilib' });
+    // MƏHSUL üçün internet axtarışı LƏĞV OLUNUB (2026-12): sayt yalnız öz elanlarını və
+    // sorğu/təklif axınını göstərir. Bu ünvan yalnız çatdakı ŞƏXS axtarışına (sosial
+    // media profilləri) xidmət edir; başqa rejim rədd olunur ki, kredit xərclənməsin.
+    if (String(req.body?.mode || '').toLowerCase() !== 'person') {
+      res.status(410).json({ success: false, message: 'İnternet axtarışı ləğv olunub' });
       return;
     }
     if (!webSearchEnabled()) {
@@ -172,7 +174,7 @@ router.post('/search/web', webSearchLimiter, adminAuth, async (req: AuthRequest,
 
     // Yazı səhvi («samsunq» → «samsung») — yalnız məhsul axtarışında, məşhur marka/mal
     // siyahısına görə. Şəxs axtarışında ad/istifadəçi adı olduğu kimi qalır.
-    const correctedQuery = mode === 'person' ? null : correctQueryForWeb(q);
+    const correctedQuery: string | null = null;
     const data = await webSearch(correctedQuery || q, mode, mode === 'person' ? undefined : scope);
     // ŞƏXS rejimində motor xəta versə də dayanmırıq: birbaşa profil yoxlaması
     // (probe) motordan asılı deyil və çox vaxt nəticəni məhz o tapır.

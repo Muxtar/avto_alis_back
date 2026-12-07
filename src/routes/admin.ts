@@ -360,11 +360,10 @@ router.post('/admin/ai/test', requirePermission('ai'), async (req: AuthRequest, 
     const token = (req.headers.authorization || '').replace('Bearer ', '');
     const trim = (s: string, n = 400) => (s || '').slice(0, n);
 
-    if (id === 'ai_websearch_tavily' || id === 'ai_websearch_claude' || id === 'ai_person_search') {
+    if (id === 'ai_person_search') {
       if (!process.env.TAVILY_API_KEY && !process.env.ANTHROPIC_API_KEY) { res.json({ success: true, ok: false, output: 'Açar yoxdur (TAVILY/ANTHROPIC).' }); return; }
-      const engine = id === 'ai_person_search' ? 'person' : id === 'ai_websearch_claude' ? 'claude' : 'tavily';
-      const q = engine === 'person' ? 'İlham Əliyev' : 'iPhone 15';
-      const r = await runWebSearchTest(engine as any, q);
+      const q = 'İlham Əliyev';
+      const r = await runWebSearchTest('person', q);
       const lines = (r.results || []).slice(0, 3).map((x) => `• ${trim(x.title, 70)}${x.price ? ` — ${x.price} AZN` : ''}${x.platform ? ` (${x.platform})` : ''} [${x.site}]`);
       res.json({
         success: true, ok: r.ok && (r.results?.length ?? 0) > 0,
@@ -388,7 +387,6 @@ router.post('/admin/ai/test', requirePermission('ai'), async (req: AuthRequest, 
     if (id === 'ai_vision_search') { res.json({ success: true, manual: true, output: 'Şəkillə axtarışı test etmək üçün saytdakı axtarış çubuğunun kamera düyməsi ilə şəkil yükləyin.' }); return; }
     if (id === 'ai_identity') { res.json({ success: true, manual: true, output: 'Kimlik AI-ı real şəxsiyyət vəsiqəsi + selfi ilə (KYC axını) test olunur.' }); return; }
     if (id === 'ai_business_docs') { res.json({ success: true, manual: true, output: 'Biznes AI-ı real VÖEN/etibarnamə sənədi yüklənərək (biznes təsdiqi) test olunur.' }); return; }
-    if (id === 'internet_search') { res.json({ success: true, manual: true, output: 'Bu master açardır — alt motorları (Tavily/Claude) ayrıca test edin.' }); return; }
 
     res.status(400).json({ success: false, message: 'Bu AI üçün test yoxdur' });
   } catch (error: any) {
