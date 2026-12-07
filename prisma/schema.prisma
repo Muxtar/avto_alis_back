@@ -2324,6 +2324,8 @@ model Tender {
   ownerId       Int
   title         String
   category      String // əsas kateqoriya adı
+  subCategory   String? // «Alt kateqoriya» və ya «Alt › Növ» (məs. «Telefonlar › Smartfonlar»)
+  specs         Json? // kateqoriyaya xas tələblər: { "Yaddaş": "256 GB", "Rəng": "Qara" }
   condition     String         @default("ANY") // NEW | USED | ANY
   details       String?
   quantity      Int            @default(1)

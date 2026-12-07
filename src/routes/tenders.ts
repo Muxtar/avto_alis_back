@@ -30,6 +30,7 @@ function card(t: any, viewerId: number | null) {
   const myRank = mine ? ranked.findIndex((b) => b.id === mine.id) + 1 : 0;
   return {
     id: t.id, kind: t.kind, title: t.title, category: t.category, condition: t.condition, details: t.details,
+    subCategory: t.subCategory ?? null, specs: t.specs ?? null,
     quantity: t.quantity, city: t.city, askPrice: t.askPrice, images: t.images, durationHours: t.durationHours,
     endsAt: t.endsAt, status: t.status, createdAt: t.createdAt, payDeadline: t.payDeadline,
     bidCount: active.length, bestPrice: ranked[0]?.price ?? null,
@@ -51,6 +52,20 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     const title = String(b.title || '').trim().slice(0, 140);
     const category = String(b.category || '').trim().slice(0, 80);
     const city = String(b.city || '').trim().slice(0, 60);
+    const subCategory = String(b.subCategory || '').trim().slice(0, 160) || null;
+    // Kateqoriyaya xas tələblər: { "Yaddaş": "256 GB", ... } — yalnız qısa mətn cütləri saxlanır.
+    let specs: Record<string, string> | null = null;
+    try {
+      const raw = typeof b.specs === 'string' && b.specs ? JSON.parse(b.specs) : b.specs;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(raw).slice(0, 20)) {
+          const key = String(k).trim().slice(0, 40), val = String(v ?? '').trim().slice(0, 80);
+          if (key && val) out[key] = val;
+        }
+        if (Object.keys(out).length) specs = out;
+      }
+    } catch { /* yanlış JSON — tələblərsiz davam edirik */ }
     let condition = String(b.condition || 'ANY').toUpperCase();
     if (!CONDITIONS.includes(condition)) condition = 'ANY';
     if (kind === 'SELL' && condition === 'ANY') condition = 'USED';
@@ -69,7 +84,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     if (kind === 'SELL' && ask === null) { res.status(400).json({ success: false, message: 'Başlanğıc qiyməti yazın' }); return; }
     const files = (req.files as Express.Multer.File[]) || [];
     const { tender, targetCount } = await createTender(req.adminId!, {
-      kind, title, category, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
+      kind, title, category, subCategory, specs, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
       quantity, city, askPrice: ask, images: kind === 'SELL' ? files.map((f) => f.filename) : [], durationMinutes,
     });
     res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });

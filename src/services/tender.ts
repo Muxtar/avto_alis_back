@@ -78,14 +78,15 @@ export async function findTargets(t: { kind: string; category: string; city: str
 }
 
 export async function createTender(ownerId: number, d: {
-  kind: TenderKind; title: string; category: string; condition: string; details?: string | null;
+  kind: TenderKind; title: string; category: string; subCategory?: string | null; specs?: Record<string, string> | null;
+  condition: string; details?: string | null;
   quantity: number; city: string; askPrice?: number | null; images?: string[]; durationMinutes: number;
 }) {
   const open = await prisma.tender.count({ where: { ownerId, status: 'OPEN' } });
   if (open >= TENDER_MAX_OPEN) throw new Error(`Eyni anda ən çox ${TENDER_MAX_OPEN} açıq sorğunuz ola bilər`);
   const tender = await prisma.tender.create({
     data: {
-      kind: d.kind, ownerId, title: d.title, category: d.category, condition: d.condition, details: d.details || null,
+      kind: d.kind, ownerId, title: d.title, category: d.category, subCategory: d.subCategory || null, specs: d.specs || undefined, condition: d.condition, details: d.details || null,
       quantity: d.quantity, city: d.city, askPrice: d.askPrice ?? null, images: d.images || [],
       // `durationHours` köhnə sahədir (tam saat) — dəqiq müddət endsAt-dadır.
       durationHours: Math.max(1, Math.round(d.durationMinutes / 60)), endsAt: new Date(Date.now() + d.durationMinutes * MIN),
@@ -95,9 +96,12 @@ export async function createTender(ownerId: number, d: {
   if (targets.length) {
     await prisma.tenderTarget.createMany({ data: targets.map((userId) => ({ tenderId: tender.id, userId })), skipDuplicates: true });
     const title = d.kind === 'BUY' ? `Yeni alış sorğusu: «${d.title}»` : `Satışda: «${d.title}»`;
+    // Qarşı tərəf konkret nə istənildiyini bildirişdən də görsün: «Yaddaş: 256 GB · Rəng: Qara».
+    const want = Object.entries(d.specs || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
+    const where = [d.city, want].filter(Boolean).join(' · ');
     const body = d.kind === 'BUY'
-      ? `${d.city} · ${d.quantity} ədəd. Qiymət təklifinizi ${durationLabel(d.durationMinutes)} ərzində verin — ən ucuz təklif qazanır.`
-      : `${d.city} · başlanğıc qiymət ${d.askPrice} ₼. ${durationLabel(d.durationMinutes)} ərzində təklif verin — ən yüksək təklif qazanır.`;
+      ? `${where} · ${d.quantity} ədəd. Qiymət təklifinizi ${durationLabel(d.durationMinutes)} ərzində verin — ən ucuz təklif qazanır.`
+      : `${where} · başlanğıc qiymət ${d.askPrice} ₼. ${durationLabel(d.durationMinutes)} ərzində təklif verin — ən yüksək təklif qazanır.`;
     await prisma.notification.createMany({ data: targets.map((userId) => ({ userId, type: 'INQUIRY', title, body, link: `/sorgu/${tender.id}` })) }).catch(() => {});
     pushLive(targets, { kind: 'notification', toast: title, tone: 'info' });
   }
