@@ -288,6 +288,8 @@ model User {
   tenderTargets       TenderTarget[]
   // «Alış pəncərəsi»: bu kateqoriyalarda satış sorğularını (fərdi şəxs mal satır) qəbul edir.
   tenderBuyCategories String[]       @default([])
+  // VÖEN-siz şəxsi obyektlər (məs. ev ünvanı) — bax: model PersonalObject.
+  personalObjects     PersonalObject[]
 }
 
 model Vehicle {
@@ -1310,6 +1312,25 @@ model BankAccount {
   business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
 
   @@index([businessId])
+}
+
+// VÖEN-siz ŞƏXSİ OBYEKT — fərdi şəxsin öz ünvanı (əksərən ev), oradan alqı-satqı edir.
+// Biznes (VÖEN) tələb etmir. Mağaza kateqoriyaları üzrə alış sorğuları bura da göndərilir.
+model PersonalObject {
+  id            Int      @id @default(autoincrement())
+  userId        Int
+  name          String
+  address       String
+  city          String
+  latitude      Float?
+  longitude     Float?
+  activityAreas String[] @default([]) // mağaza kateqoriyaları (ən azı biri)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([city])
 }
 
 model BusinessObject {

@@ -15,6 +15,8 @@ import {
   TENDER_MIN_MINUTES, TENDER_MAX_MINUTES, TENDER_DEFAULT_MINUTES, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, type TenderKind,
 } from '../services/tender';
 
+import { STORE_CATEGORIES } from '../services/storeCategories';
+
 const router = Router();
 const prisma = new PrismaClient();
 
@@ -78,7 +80,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     const durationMinutes = Math.round(rawMin);
     const ask = b.askPrice !== undefined && b.askPrice !== '' ? Number(b.askPrice) : null;
     if (title.length < 3) { res.status(400).json({ success: false, message: 'Məhsulun adını yazın (ən azı 3 simvol)' }); return; }
-    if (!category) { res.status(400).json({ success: false, message: 'Kateqoriyanı seçin' }); return; }
+    if (!STORE_CATEGORIES.includes(category)) { res.status(400).json({ success: false, message: 'Mağaza kateqoriyasını seçin' }); return; }
     if (!city) { res.status(400).json({ success: false, message: 'Şəhəri seçin' }); return; }
     if (ask !== null && (!Number.isFinite(ask) || ask <= 0)) { res.status(400).json({ success: false, message: 'Qiymət düzgün deyil' }); return; }
     if (kind === 'SELL' && ask === null) { res.status(400).json({ success: false, message: 'Başlanğıc qiyməti yazın' }); return; }

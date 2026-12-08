@@ -16,6 +16,7 @@ import path from 'path';
 import { archiveBusinessPayee } from '../services/payoutArchive';
 import { pushLive, pushAdmins, pushPublicListings } from '../services/live';
 import { STAFF_PERMS, STAFF_ROLES, STAFF_PERM_LABEL, effectivePerms, permsToData, hasObjectPerm, hasBusinessPerm, canManageOrderAsSeller } from '../services/bizAccess';
+import { cleanStoreCategories, STORE_CATEGORY_REQUIRED } from '../services/storeCategories';
 import { staffWithPerm, objectOfOrder, logStaffActivity } from '../services/staffWork';
 
 const PUBLIC_BACKEND_URL = process.env.PUBLIC_BACKEND_URL || `http://localhost:${process.env.PORT || 5001}`;
@@ -663,6 +664,9 @@ router.post('/me/businesses/:id/objects', adminAuth, async (req: AuthRequest, re
     if (!(await ownsBiz(businessId, req.adminId!))) { res.status(403).json({ success: false, message: 'İcazə yoxdur' }); return; }
     const { name, phone, address, city, latitude, longitude, activityAreas } = req.body;
     if (!name?.trim() || !address?.trim()) { res.status(400).json({ success: false, message: 'Obyekt adı və ünvanı tələb olunur' }); return; }
+    // Hər obyektdə ən azı bir mağaza kateqoriyası olmalıdır — sorğular ona görə paylanır.
+    const areas = cleanStoreCategories(activityAreas);
+    if (!areas.length) { res.status(400).json({ success: false, message: STORE_CATEGORY_REQUIRED }); return; }
     const chk = await validateObjectPhone(businessId, phone);
     if (!chk.ok) { res.status(400).json({ success: false, message: chk.message }); return; }
     const obj = await prisma.businessObject.create({
@@ -674,7 +678,7 @@ router.post('/me/businesses/:id/objects', adminAuth, async (req: AuthRequest, re
         city: city?.trim() || null,
         latitude: latitude != null ? parseFloat(latitude) : null,
         longitude: longitude != null ? parseFloat(longitude) : null,
-        activityAreas: Array.isArray(activityAreas) ? activityAreas.filter((x: any) => typeof x === 'string') : [],
+        activityAreas: areas,
       },
     });
     pushAdmins('object', { id: obj.id });
@@ -720,6 +724,7 @@ router.put('/me/objects/:id', adminAuth, async (req: AuthRequest, res: Response)
     const owned = await ownsObject(id, req.adminId!);
     if (!owned) { res.status(403).json({ success: false, message: 'İcazə yoxdur' }); return; }
     const { name, phone, address, city, latitude, longitude, activityAreas } = req.body;
+    if (activityAreas !== undefined && !cleanStoreCategories(activityAreas).length) { res.status(400).json({ success: false, message: STORE_CATEGORY_REQUIRED }); return; }
     if (phone !== undefined) {
       const chk = await validateObjectPhone(owned.businessId, phone);
       if (!chk.ok) { res.status(400).json({ success: false, message: chk.message }); return; }
@@ -733,10 +738,79 @@ router.put('/me/objects/:id', adminAuth, async (req: AuthRequest, res: Response)
         ...(city !== undefined && { city: city?.trim() || null }),
         ...(latitude !== undefined && { latitude: latitude != null ? parseFloat(latitude) : null }),
         ...(longitude !== undefined && { longitude: longitude != null ? parseFloat(longitude) : null }),
-        ...(activityAreas !== undefined && { activityAreas: Array.isArray(activityAreas) ? activityAreas.filter((x: any) => typeof x === 'string') : [] }),
+        ...(activityAreas !== undefined && { activityAreas: cleanStoreCategories(activityAreas) }),
       },
     });
     res.json({ success: true, object: updated });
+  } catch (error: any) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+// ── VÖEN-siz ŞƏXSİ OBYEKTLƏR ──
+// Fərdi şəxs biznes (VÖEN) açmadan özünə obyekt qeyd edir — əksərən ev ünvanı.
+// Seçdiyi mağaza kateqoriyaları üzrə alış sorğuları ona da göndərilir.
+const PERSONAL_OBJECT_MAX = 3;
+function personalObjectData(body: any): { data?: { name: string; address: string; city: string; latitude: number | null; longitude: number | null; activityAreas: string[] }; error?: string } {
+  const name = String(body?.name || '').trim().slice(0, 80);
+  const address = String(body?.address || '').trim().slice(0, 200);
+  const city = String(body?.city || '').trim().slice(0, 60);
+  const areas = cleanStoreCategories(body?.activityAreas);
+  if (name.length < 2) return { error: 'Obyektin adını yazın' };
+  if (!city) return { error: 'Şəhəri seçin' };
+  if (address.length < 3) return { error: 'Ünvanı yazın' };
+  if (!areas.length) return { error: STORE_CATEGORY_REQUIRED };
+  const lat = body?.latitude != null && body.latitude !== '' ? parseFloat(body.latitude) : NaN;
+  const lng = body?.longitude != null && body.longitude !== '' ? parseFloat(body.longitude) : NaN;
+  return { data: { name, address, city, latitude: Number.isFinite(lat) ? lat : null, longitude: Number.isFinite(lng) ? lng : null, activityAreas: areas } };
+}
+
+router.get('/me/personal-objects', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const objects = await prisma.personalObject.findMany({ where: { userId: req.adminId! }, orderBy: { id: 'asc' } });
+    res.json({ success: true, objects, max: PERSONAL_OBJECT_MAX });
+  } catch (error: any) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+router.post('/me/personal-objects', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { data, error } = personalObjectData(req.body);
+    if (!data) { res.status(400).json({ success: false, message: error }); return; }
+    const count = await prisma.personalObject.count({ where: { userId: req.adminId! } });
+    if (count >= PERSONAL_OBJECT_MAX) { res.status(400).json({ success: false, message: `Ən çox ${PERSONAL_OBJECT_MAX} şəxsi obyekt qeyd etmək olar` }); return; }
+    const object = await prisma.personalObject.create({ data: { ...data, userId: req.adminId! } });
+    res.status(201).json({ success: true, object });
+  } catch (error: any) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+router.put('/me/personal-objects/:id', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id);
+    const own = await prisma.personalObject.findFirst({ where: { id, userId: req.adminId! }, select: { id: true } });
+    if (!own) { res.status(404).json({ success: false, message: 'Obyekt tapılmadı' }); return; }
+    // Yalnız aktiv/passiv dəyişirsə, qalan sahələr tələb olunmur.
+    if (Object.keys(req.body || {}).length === 1 && typeof req.body.isActive === 'boolean') {
+      const object = await prisma.personalObject.update({ where: { id }, data: { isActive: req.body.isActive } });
+      res.json({ success: true, object }); return;
+    }
+    const { data, error } = personalObjectData(req.body);
+    if (!data) { res.status(400).json({ success: false, message: error }); return; }
+    const object = await prisma.personalObject.update({ where: { id }, data: { ...data, ...(typeof req.body.isActive === 'boolean' && { isActive: req.body.isActive }) } });
+    res.json({ success: true, object });
+  } catch (error: any) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+router.delete('/me/personal-objects/:id', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const done = await prisma.personalObject.deleteMany({ where: { id: parseInt(req.params.id), userId: req.adminId! } });
+    if (!done.count) { res.status(404).json({ success: false, message: 'Obyekt tapılmadı' }); return; }
+    res.json({ success: true });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }

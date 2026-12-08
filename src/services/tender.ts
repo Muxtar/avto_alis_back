@@ -60,6 +60,13 @@ export async function findTargets(t: { kind: string; category: string; city: str
       take: 500,
     });
     for (const o of objects) ids.add(o.business.userId);
+    // 1b) VÖEN-siz şəxsi obyektlər (məs. ev ünvanı) — eyni şəhər və mağaza kateqoriyası.
+    const personal = await prisma.personalObject.findMany({
+      where: { isActive: true, city: ci(t.city), activityAreas: { has: t.category } },
+      select: { userId: true },
+      take: 500,
+    });
+    for (const p of personal) ids.add(p.userId);
     // 2) Həmin şəhərdə bu kateqoriyada elanı olan doğrulanmış satıcılar.
     const sellers = await prisma.listing.findMany({
       where: { ...publicListingWhere(), category: { startsWith: t.category }, city: ci(t.city), user: { sellerVerified: true } },
@@ -123,9 +130,10 @@ export async function placeBid(tenderId: number, bidderId: number, d: { price: n
 
   const mine = await prisma.tenderBid.findUnique({ where: { tenderId_bidderId: { tenderId, bidderId } } });
   if (tender.kind === 'BUY') {
-    // Satan tərəf — doğrulanmış satıcı olmalıdır.
+    // Satan tərəf — doğrulanmış satıcı, yaxud bu kateqoriyada şəxsi obyekti olan şəxs.
     const u = await prisma.user.findUnique({ where: { id: bidderId }, select: { sellerVerified: true } });
-    if (!u?.sellerVerified) throw Object.assign(new Error('Təklif vermək üçün satıcı kimi təsdiqlənməlisiniz'), { needsVerification: true });
+    const personal = u?.sellerVerified ? 1 : await prisma.personalObject.count({ where: { userId: bidderId, isActive: true, activityAreas: { has: tender.category } } });
+    if (!u?.sellerVerified && !personal) throw Object.assign(new Error('Təklif vermək üçün bu kateqoriyada obyektiniz olmalıdır (mağaza və ya şəxsi obyekt)'), { needsVerification: true });
     if (tender.askPrice && price > tender.askPrice) throw new Error(`Alıcının maksimum büdcəsi ${tender.askPrice} ₼-dır`);
     if (mine && mine.status === 'ACTIVE' && price > mine.price - TENDER_MIN_STEP) throw new Error(`Yeni təklif əvvəlkindən ən azı ${TENDER_MIN_STEP} ₼ ucuz olmalıdır (hazırda ${mine.price} ₼)`);
   } else {
