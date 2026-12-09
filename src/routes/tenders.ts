@@ -12,7 +12,7 @@ import { inquiryLimiter } from '../middleware/rateLimiter';
 import { publicListingWhere } from '../services/listingVisibility';
 import {
   createTender, repeatTender, placeBid, awardTender, reportDeal, settleDueTenders, rankBids, tenderReach, trustOf, hasObjectFor,
-  askQuestion, answerQuestion,
+  askQuestion, answerQuestion, BID_WARRANTIES, TENDER_AUTO_RULES_MAX, TENDER_AUTO_STEP,
   TENDER_MIN_MINUTES, TENDER_MAX_MINUTES, TENDER_DEFAULT_MINUTES, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, TENDER_SELECT_TOP, TENDER_SELECT_HOURS, TENDER_MAX_QUESTIONS,
   type TenderKind,
 } from '../services/tender';
@@ -25,7 +25,7 @@ const CONDITIONS = ['NEW', 'USED', 'ANY'];
 
 type BidRow = {
   id: number; bidderId: number; price: number; message: string | null; listingId: number | null; status: string; createdAt: Date; updatedAt: Date;
-  condition: string | null; warranty: string | null; delivery: boolean; images: string[];
+  condition: string | null; warranty: string | null; delivery: boolean; images: string[]; autoMin: number | null; autoStep: number | null;
 };
 
 /** Siyahı kartı üçün qısa görünüş (heç bir şəxsi məlumat yoxdur). */
@@ -172,6 +172,72 @@ router.get('/tenders/my-listings', adminAuth, async (req: AuthRequest, res: Resp
   }
 });
 
+// ── AVTO-TƏKLİF QAYDALARI ── (bax: services/tender.ts → autoBidOnCreate / resolveAutoBids)
+function autoRuleData(b: any): { data?: { keywords: string; category: string; startPrice: number; minPrice: number; step: number; condition: string; warranty: string; delivery: boolean; message: string | null }; error?: string } {
+  const keywords = String(b?.keywords || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+  const category = String(b?.category || '');
+  const startPrice = Math.round(Number(b?.startPrice) * 100) / 100, minPrice = Math.round(Number(b?.minPrice) * 100) / 100;
+  const step = Math.round((Number(b?.step) || TENDER_AUTO_STEP) * 100) / 100;
+  if (keywords.length < 3) return { error: 'Məhsulun adını yazın (məs. iphone 17 pro max)' };
+  if (!STORE_CATEGORIES.includes(category)) return { error: 'Mağaza kateqoriyasını seçin' };
+  if (!(startPrice > 0) || !(minPrice > 0)) return { error: 'Normal və minimum qiyməti yazın' };
+  if (minPrice > startPrice) return { error: 'Minimum qiymət normal qiymətdən yuxarı ola bilməz' };
+  if (step < TENDER_MIN_STEP || step > startPrice) return { error: `Addım ən azı ${TENDER_MIN_STEP} ₼ olmalıdır` };
+  const condition = String(b?.condition || 'NEW').toUpperCase() === 'USED' ? 'USED' : 'NEW';
+  const warranty = BID_WARRANTIES.includes(String(b?.warranty || '').toUpperCase()) ? String(b.warranty).toUpperCase() : 'NONE';
+  return { data: { keywords, category, startPrice, minPrice, step, condition, warranty, delivery: b?.delivery === true || b?.delivery === 'true', message: String(b?.message || '').trim().slice(0, 500) || null } };
+}
+
+router.get('/tenders/auto-rules', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const rules = await prisma.tenderAutoRule.findMany({ where: { userId: req.adminId! }, orderBy: { id: 'desc' } });
+    res.json({ success: true, rules, max: TENDER_AUTO_RULES_MAX });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+router.post('/tenders/auto-rules', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { data, error } = autoRuleData(req.body);
+    if (!data) { res.status(400).json({ success: false, message: error }); return; }
+    // Avto-təklif yalnız sorğu ala bilən satıcı üçün işləyir — bu kateqoriyada obyekti olmalıdır.
+    if (!(await hasObjectFor(req.adminId!, 'activityAreas', data.category))) { fail(res, { needsObject: true, message: `Avto-təklif üçün «${data.category}» kateqoriyasında obyektiniz olmalıdır (mağaza və ya təsdiqlənmiş şəxsi obyekt)` }); return; }
+    const count = await prisma.tenderAutoRule.count({ where: { userId: req.adminId! } });
+    if (count >= TENDER_AUTO_RULES_MAX) { res.status(400).json({ success: false, message: `Ən çox ${TENDER_AUTO_RULES_MAX} qayda yaratmaq olar` }); return; }
+    const rule = await prisma.tenderAutoRule.create({ data: { ...data, userId: req.adminId! } });
+    res.status(201).json({ success: true, rule });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+router.put('/tenders/auto-rules/:rid', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseInt(String(req.params.rid));
+    const own = await prisma.tenderAutoRule.findFirst({ where: { id, userId: req.adminId! }, select: { id: true } });
+    if (!own) { res.status(404).json({ success: false, message: 'Qayda tapılmadı' }); return; }
+    if (Object.keys(req.body || {}).length === 1 && typeof req.body.isActive === 'boolean') {
+      res.json({ success: true, rule: await prisma.tenderAutoRule.update({ where: { id }, data: { isActive: req.body.isActive } }) }); return;
+    }
+    const { data, error } = autoRuleData(req.body);
+    if (!data) { res.status(400).json({ success: false, message: error }); return; }
+    res.json({ success: true, rule: await prisma.tenderAutoRule.update({ where: { id }, data }) });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+router.delete('/tenders/auto-rules/:rid', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const done = await prisma.tenderAutoRule.deleteMany({ where: { id: parseInt(String(req.params.rid)), userId: req.adminId! } });
+    if (!done.count) { res.status(404).json({ success: false, message: 'Qayda tapılmadı' }); return; }
+    res.json({ success: true });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
 // GET /tenders/:id — tam görünüş. Təkliflər roldan asılı göstərilir.
 router.get('/tenders/:id', async (req: Request, res: Response) => {
   try {
@@ -211,6 +277,8 @@ router.get('/tenders/:id', async (req: Request, res: Response) => {
         id: b.id, rank: i + 1, price: b.price, status: b.status, mine, updatedAt: b.updatedAt,
         // Şərtlər hamıya görünür (rəqib də müqayisə edə bilsin); mesaj, şəkil və elan — yalnız sahibə və müəllifə.
         condition: b.condition, warranty: b.warranty, delivery: b.delivery,
+        // Avto-endirmənin minimumu yalnız təklifin öz müəllifinə görünür.
+        autoMin: mine ? b.autoMin : null, autoStep: mine ? b.autoStep : null,
         message: isOwner || mine ? b.message : null,
         images: isOwner || mine ? b.images : [],
         listing: (isOwner || mine) && l ? { id: l.id, title: l.title, image: l.images?.[0] || null, online: !!(l.businessId || l.businessObjectId) } : null,
@@ -248,6 +316,7 @@ router.post('/tenders/:id/bid', inquiryLimiter, adminAuth, upload.array('images'
       price: Number(b.price), message: b.message, listingId: b.listingId ? Number(b.listingId) : null,
       condition: b.condition, warranty: b.warranty, delivery: b.delivery === '1' || b.delivery === 'true' || b.delivery === true,
       images: files.map((f) => f.filename),
+      autoMin: b.autoMin ? Number(b.autoMin) : null, autoStep: b.autoStep ? Number(b.autoStep) : null,
     });
     res.json({ success: true, bid: { id: r.bid.id, price: r.bid.price }, endsAt: r.endsAt });
   } catch (e: any) {

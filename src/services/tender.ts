@@ -43,6 +43,8 @@ export const TENDER_MIN_STEP = 1;                     // öz təklifini dəyiş�
 export const TENDER_SELECT_HOURS = 2;                 // vaxt bitəndən sonra sahibin seçim müddəti
 export const TENDER_SELECT_TOP = 3;                   // sahib ilk neçə təklifdən seçir
 export const TENDER_REMIND_MINUTES = 30;              // bitməyə N dəqiqə qalmış xatırlatma
+export const TENDER_AUTO_RULES_MAX = 30;               // bir satıcının avto-təklif qaydalarının sayı
+export const TENDER_AUTO_STEP = 10;                    // avto-təklifin standart addımı (₼)
 export const TENDER_MAX_QUESTIONS = 3;                // bir şəxsin bir sorğuya verə biləcəyi sual sayı
 
 export type TenderKind = 'BUY' | 'SELL';
@@ -176,6 +178,8 @@ export async function createTender(ownerId: number, d: {
       ? `${where} · ${d.category} · ${d.quantity} ədəd. Qiymət və şərtlərinizi ${durationLabel(d.durationMinutes)} ərzində yazın.`
       : `${where} · ${d.category} · başlanğıc qiymət ${d.askPrice} ₼. ${durationLabel(d.durationMinutes)} ərzində təklif verin.`;
     await notifyMany(targets, title, body, `/sorgu/${tender.id}`);
+    // Avto-təklif qaydası olan satıcılar üçün sistem dərhal təklif verir.
+    if (d.kind === 'BUY') await autoBidOnCreate(tender, targets).catch((e) => console.error('[tender] auto', tender.id, e?.message));
   }
   return { tender, targetCount: targets.length };
 }
@@ -200,6 +204,7 @@ export function rankBids<T extends { price: number; updatedAt: Date }>(kind: str
 export async function placeBid(tenderId: number, bidderId: number, d: {
   price: number; message?: string | null; listingId?: number | null;
   condition?: string | null; warranty?: string | null; delivery?: boolean; images?: string[];
+  autoMin?: number | null; autoStep?: number | null;   // avto-endirmə: minimuma qədər sistem özü endirir
 }) {
   const tender = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: { where: { status: 'ACTIVE' } } } });
   if (!tender) throw new Error('Sorğu tapılmadı');
@@ -241,7 +246,14 @@ export async function placeBid(tenderId: number, bidderId: number, d: {
   const message = d.message ? String(d.message).trim().slice(0, 500) : null;
   // Yeni şəkil göndərilməyibsə, əvvəlkilər qalır.
   const images = d.images?.length ? d.images.slice(0, 3) : mine?.images || [];
-  const data = { price, message, listingId, condition, warranty, delivery, images };
+  // Avto-endirmə yalnız BUY sorğusunda (satıcı tərəfi): minimum qiymətdən aşağı düşmür.
+  let autoMin: number | null = null, autoStep: number | null = null;
+  if (tender.kind === 'BUY' && d.autoMin != null && Number(d.autoMin) > 0) {
+    autoMin = Math.round(Number(d.autoMin) * 100) / 100;
+    if (!Number.isFinite(autoMin) || autoMin > price) throw new Error('Minimum qiymət təklif etdiyiniz qiymətdən yuxarı ola bilməz');
+    autoStep = Math.max(TENDER_MIN_STEP, Math.round((Number(d.autoStep) || TENDER_AUTO_STEP) * 100) / 100);
+  }
+  const data = { price, message, listingId, condition, warranty, delivery, images, autoMin, autoStep };
   const bid = mine
     ? await prisma.tenderBid.update({ where: { id: mine.id }, data: { ...data, status: 'ACTIVE' } })
     : await prisma.tenderBid.create({ data: { ...data, tenderId, bidderId } });
@@ -262,7 +274,103 @@ export async function placeBid(tenderId: number, bidderId: number, d: {
     await notify(prevLeader.bidderId, `Təklifiniz geridə qaldı — «${tender.title}»`, tender.kind === 'BUY' ? `Rəqib ${price} ₼ təklif etdi. Önə keçmək üçün qiyməti endirin.` : `Rəqib ${price} ₼ təklif etdi. Önə keçmək üçün qiyməti artırın.`, `/sorgu/${tenderId}`);
   }
   ping([tender.ownerId, ...tender.bids.map((b) => b.bidderId), bidderId], tenderId);
+  // Rəqiblərin (və ya özünün) avto-təklifi varsa, sistem qiymətləri minimumlara qədər endirir.
+  if (tender.kind === 'BUY') await resolveAutoBids(tenderId).catch((e) => console.error('[tender] auto', tenderId, e?.message));
   return { bid, endsAt };
+}
+
+// ── AVTO-TƏKLİF ──
+// Satıcı qiymət aralığı qoyur: normal qiymət (ilk təklif) və minimum. Rəqib daha ucuz təklif
+// verəndə sistem onun təklifini rəqibdən bir addım ucuz edir, amma minimumdan aşağı düşmür.
+// Məs. normal 2400, minimum 2200, addım 50: rəqib 2300 verir → sistem 2250 yazır; daha ucuz
+// təklif gəlməsə, 2250-yə satılır. Rəqib 2200-dən aşağı düşsə, sistem dayanır.
+const r2 = (n: number) => Math.round(n * 100) / 100;
+/** Müqayisə üçün sadələşdirmə: kiçik hərf, Azərbaycan hərfləri latın qarşılığına («Qırmızı» = «qirmizi»). */
+export function foldText(s: string): string {
+  const map: Record<string, string> = { ə: 'e', ı: 'i', ö: 'o', ü: 'u', ş: 's', ç: 'c', ğ: 'g' };
+  return String(s || '').replace(/[İI]/g, 'i').toLowerCase().replace(/[əıöüşçğ]/g, (c) => map[c]).replace(/[^a-z0-9а-яё]+/g, ' ').trim();
+}
+/** Qaydanın bütün açar sözləri sorğunun adında və ya qeydində varmı. Rəqəmlər tam, sözlər əvvəldən uyğun gəlməlidir. */
+export function ruleMatches(keywords: string, text: string): boolean {
+  const words = foldText(keywords).split(' ').filter(Boolean);
+  if (!words.length) return false;
+  const hay = ` ${foldText(text)} `;
+  return words.every((w) => (/^\d+$/.test(w) ? hay.includes(` ${w} `) : hay.includes(` ${w}`)));
+}
+
+/** Yeni alış sorğusu: avto-təklif qaydası uyğun gələn satıcılar üçün sistem təklif verir. */
+async function autoBidOnCreate(t: { id: number; title: string; details: string | null; category: string; condition: string; askPrice: number | null; ownerId: number }, targets: number[]) {
+  const rules = await prisma.tenderAutoRule.findMany({ where: { isActive: true, category: t.category, userId: { in: targets } }, orderBy: { id: 'asc' } });
+  if (!rules.length) return;
+  const text = `${t.title} ${t.details || ''}`;
+  const picked = new Map<number, typeof rules[number]>();
+  for (const r of rules) {
+    if (!ruleMatches(r.keywords, text)) continue;
+    if (t.condition !== 'ANY' && r.condition !== t.condition) continue;
+    if (t.askPrice && t.askPrice < r.minPrice) continue;                 // alıcının büdcəsi minimumdan aşağıdır
+    const prev = picked.get(r.userId);
+    // Bir satıcının bir neçə qaydası uyğundursa — ən dəqiqi (ən çox açar sözü olan).
+    if (!prev || foldText(r.keywords).split(' ').length > foldText(prev.keywords).split(' ').length) picked.set(r.userId, r);
+  }
+  for (const r of picked.values()) {
+    const price = r2(t.askPrice ? Math.min(r.startPrice, t.askPrice) : r.startPrice);
+    const made = await prisma.tenderBid.create({
+      data: { tenderId: t.id, bidderId: r.userId, price, message: r.message, condition: r.condition, warranty: r.warranty, delivery: r.delivery, autoMin: r.minPrice, autoStep: r.step },
+    }).catch(() => null);
+    if (!made) continue;
+    await prisma.tenderAutoRule.update({ where: { id: r.id }, data: { usedCount: { increment: 1 } } }).catch(() => {});
+    await prisma.tenderTarget.updateMany({ where: { tenderId: t.id, userId: r.userId }, data: { seen: true } });
+    await notify(r.userId, `Avto-təklif verildi: ${price} ₼ — «${t.title}»`, `«${r.keywords}» qaydanıza uyğun sorğu gəldi. Sistem ${r.minPrice} ₼-ə qədər özü endirəcək.`, `/sorgu/${t.id}`);
+  }
+  if (!picked.size) return;
+  await notify(t.ownerId, `${picked.size} təklif gəldi — «${t.title}»`, 'Sorğunuza ilk qiymət təklifləri gəldi.', `/sorgu/${t.id}`);
+  await resolveAutoBids(t.id);
+}
+
+/** Avto-təklifləri bir-biri və əl ilə verilən təkliflərlə yarışdır: hər biri minimumuna qədər enir. */
+export async function resolveAutoBids(tenderId: number) {
+  const t = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: { where: { status: 'ACTIVE' } } } });
+  if (!t || t.kind !== 'BUY' || t.status !== 'OPEN' || t.endsAt <= new Date() || !t.bids.some((b) => b.autoMin != null)) return;
+  // Yaddaşda oynat, sonda yalnız dəyişənləri yaz.
+  const sim = t.bids.map((b) => ({ id: b.id, bidderId: b.bidderId, price: b.price, min: b.autoMin, step: b.autoStep || TENDER_AUTO_STEP, ord: b.updatedAt.getTime() }));
+  const order = () => [...sim].sort((a, b) => a.price - b.price || a.ord - b.ord);
+  const firstLeader = order()[0];
+  const changed = new Set<number>();
+  let tick = Date.now();
+  for (let i = 0; i < 20000; i++) {
+    const ranked = order();
+    const leader = ranked[0];
+    // Geridə qalan və hələ enə bilən avto-təklif.
+    const cand = ranked.find((b) => b.id !== leader.id && b.min != null && b.min < leader.price);
+    if (!cand) break;
+    cand.price = Math.max(cand.min!, r2(leader.price - cand.step));
+    cand.ord = ++tick;
+    changed.add(cand.id);
+  }
+  // Önə keçə bilməyən avto-təkliflər də minimumlarına enir — ilk 3-lük və ehtiyat sıra düzgün olsun.
+  const top = order()[0];
+  for (const b of sim) {
+    if (b.id !== top.id && b.min != null && b.price > b.min) { b.price = b.min; b.ord = ++tick; changed.add(b.id); }
+  }
+  if (!changed.size) return;
+  for (const b of sim.filter((x) => changed.has(x.id)).sort((a, b) => a.ord - b.ord)) {
+    await prisma.tenderBid.update({ where: { id: b.id }, data: { price: b.price } });
+  }
+  // Son dəqiqədə qiymət dəyişibsə, vaxt uzanır ki, rəqiblər cavab verə bilsin.
+  if (t.endsAt.getTime() - Date.now() < TENDER_SNIPE_MINUTES * MIN && t.extendedCount < TENDER_MAX_EXTENSIONS) {
+    await prisma.tender.update({ where: { id: tenderId }, data: { endsAt: new Date(Date.now() + TENDER_SNIPE_MINUTES * MIN), extendedCount: { increment: 1 } } });
+  }
+  const link = `/sorgu/${tenderId}`;
+  const leader = order()[0];
+  for (const b of sim.filter((x) => changed.has(x.id))) {
+    const lead = b.id === leader.id;
+    await notify(b.bidderId, `Avto-təklif: ${b.price} ₼ — «${t.title}»`,
+      lead ? 'Rəqib ucuz təklif verdi — sistem qiymətinizi endirdi, hazırda birincisiniz.' : `Minimum qiymətinizə (${b.min} ₼) çatdı, daha enmir. Rəqibin təklifi daha ucuzdur.`, link);
+  }
+  if (firstLeader.id !== leader.id && !changed.has(firstLeader.id)) {
+    await notify(firstLeader.bidderId, `Təklifiniz geridə qaldı — «${t.title}»`, `Rəqib ${leader.price} ₼ təklif etdi. Önə keçmək üçün qiyməti endirin.`, link);
+  }
+  ping([t.ownerId, ...t.bids.map((b) => b.bidderId)], tenderId);
 }
 
 // ── SUAL-CAVAB ──

@@ -290,6 +290,7 @@ model User {
   tenderBuyCategories String[]       @default([]) // KÖHNƏ, istifadə olunmur — «alıram» kateqoriyaları indi obyektdədir (buyAreas)
   tenderStrikes       Int            @default(0) // sorğuda sözünü tutmadığı sövdələşmələrin sayı (etibar göstəricisi)
   tenderQuestions     TenderQuestion[]
+  tenderAutoRules     TenderAutoRule[]
   // VÖEN-siz şəxsi obyektlər (məs. ev ünvanı) — bax: model PersonalObject.
   personalObjects     PersonalObject[]
 }
@@ -2397,6 +2398,10 @@ model TenderBid {
   warranty  String? // OFFICIAL | STORE | NONE
   delivery  Boolean  @default(false) // çatdırılma var
   images    String[] @default([])
+  // AVTO-TƏKLİF: rəqib daha ucuz təklif verəndə sistem bu təklifi autoStep addımı ilə
+  // autoMin-ə qədər özü endirir. Yalnız təklifin sahibi görür.
+  autoMin   Float?
+  autoStep  Float?
   status    String   @default("ACTIVE") // ACTIVE | WITHDRAWN | WON | LOST | DROPPED (qalib oldu, amma sözünü tutmadı)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2405,6 +2410,30 @@ model TenderBid {
 
   @@unique([tenderId, bidderId])
   @@index([bidderId, status])
+}
+
+// AVTO-TƏKLİF QAYDASI — satıcı məhsul üçün qiymət aralığı qoyur (məs. «iphone 17 pro max qırmızı»:
+// normal 2400 ₼, minimum 2200 ₼). Uyğun alış sorğusu gələndə sistem onun adından normal qiymətlə
+// təklif verir və rəqiblər ucuzlaşdırdıqca minimuma qədər addım-addım endirir — satıcı saytda olmasa da.
+model TenderAutoRule {
+  id         Int      @id @default(autoincrement())
+  userId     Int
+  keywords   String // sorğunun adında/qeydində HAMISI olmalı sözlər
+  category   String // mağaza kateqoriyası
+  startPrice Float // normal qiymət — ilk təklif
+  minPrice   Float // bundan aşağı düşmür
+  step       Float    @default(10) // rəqibdən neçə ₼ ucuz təklif etsin
+  condition  String   @default("NEW") // NEW | USED
+  warranty   String   @default("NONE") // OFFICIAL | STORE | NONE
+  delivery   Boolean  @default(false)
+  message    String?
+  isActive   Boolean  @default(true)
+  usedCount  Int      @default(0) // neçə sorğuya avtomatik təklif verilib
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([category, isActive])
 }
 
 // Təklifdən əvvəl satıcının anonim sualı — sual və cavabı sorğuya baxan hər kəs görür.
