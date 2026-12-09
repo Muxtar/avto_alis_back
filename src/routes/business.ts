@@ -662,7 +662,7 @@ router.post('/me/businesses/:id/objects', adminAuth, async (req: AuthRequest, re
   try {
     const businessId = parseInt(req.params.id);
     if (!(await ownsBiz(businessId, req.adminId!))) { res.status(403).json({ success: false, message: 'İcazə yoxdur' }); return; }
-    const { name, phone, address, city, latitude, longitude, activityAreas } = req.body;
+    const { name, phone, address, city, latitude, longitude, activityAreas, buyAreas } = req.body;
     if (!name?.trim() || !address?.trim()) { res.status(400).json({ success: false, message: 'Obyekt adı və ünvanı tələb olunur' }); return; }
     // Hər obyektdə ən azı bir mağaza kateqoriyası olmalıdır — sorğular ona görə paylanır.
     const areas = cleanStoreCategories(activityAreas);
@@ -679,6 +679,7 @@ router.post('/me/businesses/:id/objects', adminAuth, async (req: AuthRequest, re
         latitude: latitude != null ? parseFloat(latitude) : null,
         longitude: longitude != null ? parseFloat(longitude) : null,
         activityAreas: areas,
+        buyAreas: cleanStoreCategories(buyAreas),
       },
     });
     pushAdmins('object', { id: obj.id });
@@ -723,7 +724,7 @@ router.put('/me/objects/:id', adminAuth, async (req: AuthRequest, res: Response)
     const id = parseInt(req.params.id);
     const owned = await ownsObject(id, req.adminId!);
     if (!owned) { res.status(403).json({ success: false, message: 'İcazə yoxdur' }); return; }
-    const { name, phone, address, city, latitude, longitude, activityAreas } = req.body;
+    const { name, phone, address, city, latitude, longitude, activityAreas, buyAreas } = req.body;
     if (activityAreas !== undefined && !cleanStoreCategories(activityAreas).length) { res.status(400).json({ success: false, message: STORE_CATEGORY_REQUIRED }); return; }
     if (phone !== undefined) {
       const chk = await validateObjectPhone(owned.businessId, phone);
@@ -739,6 +740,7 @@ router.put('/me/objects/:id', adminAuth, async (req: AuthRequest, res: Response)
         ...(latitude !== undefined && { latitude: latitude != null ? parseFloat(latitude) : null }),
         ...(longitude !== undefined && { longitude: longitude != null ? parseFloat(longitude) : null }),
         ...(activityAreas !== undefined && { activityAreas: cleanStoreCategories(activityAreas) }),
+        ...(buyAreas !== undefined && { buyAreas: cleanStoreCategories(buyAreas) }),
       },
     });
     res.json({ success: true, object: updated });
@@ -749,57 +751,73 @@ router.put('/me/objects/:id', adminAuth, async (req: AuthRequest, res: Response)
 
 // ── VÖEN-siz ŞƏXSİ OBYEKTLƏR ──
 // Fərdi şəxs biznes (VÖEN) açmadan özünə obyekt qeyd edir — əksərən ev ünvanı.
-// Seçdiyi mağaza kateqoriyaları üzrə alış sorğuları ona da göndərilir.
+// «Satıram» kateqoriyalarında alış sorğuları, «alıram» kateqoriyalarında satılan mallar ona göndərilir.
+// Saxta satıcıların qarşısını almaq üçün şəxsiyyət vəsiqəsinin şəkli tələb olunur və
+// admin təsdiqləyənə qədər (status = APPROVED) obyekt işləmir.
 const PERSONAL_OBJECT_MAX = 3;
-function personalObjectData(body: any): { data?: { name: string; address: string; city: string; latitude: number | null; longitude: number | null; activityAreas: string[] }; error?: string } {
+const personalPublic = { id: true, name: true, address: true, city: true, latitude: true, longitude: true, activityAreas: true, buyAreas: true, isActive: true, status: true, rejectionReason: true, createdAt: true } as const;
+function personalObjectData(body: any): { data?: { name: string; address: string; city: string; latitude: number | null; longitude: number | null; activityAreas: string[]; buyAreas: string[] }; error?: string } {
   const name = String(body?.name || '').trim().slice(0, 80);
   const address = String(body?.address || '').trim().slice(0, 200);
   const city = String(body?.city || '').trim().slice(0, 60);
   const areas = cleanStoreCategories(body?.activityAreas);
+  const buyAreas = cleanStoreCategories(body?.buyAreas);
   if (name.length < 2) return { error: 'Obyektin adını yazın' };
   if (!city) return { error: 'Şəhəri seçin' };
   if (address.length < 3) return { error: 'Ünvanı yazın' };
-  if (!areas.length) return { error: STORE_CATEGORY_REQUIRED };
+  if (!areas.length && !buyAreas.length) return { error: 'Ən azı bir kateqoriya seçin — nə satırsınız və ya nə alırsınız' };
   const lat = body?.latitude != null && body.latitude !== '' ? parseFloat(body.latitude) : NaN;
   const lng = body?.longitude != null && body.longitude !== '' ? parseFloat(body.longitude) : NaN;
-  return { data: { name, address, city, latitude: Number.isFinite(lat) ? lat : null, longitude: Number.isFinite(lng) ? lng : null, activityAreas: areas } };
+  return { data: { name, address, city, latitude: Number.isFinite(lat) ? lat : null, longitude: Number.isFinite(lng) ? lng : null, activityAreas: areas, buyAreas } };
 }
 
 router.get('/me/personal-objects', adminAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const objects = await prisma.personalObject.findMany({ where: { userId: req.adminId! }, orderBy: { id: 'asc' } });
+    const objects = await prisma.personalObject.findMany({ where: { userId: req.adminId! }, orderBy: { id: 'asc' }, select: personalPublic });
     res.json({ success: true, objects, max: PERSONAL_OBJECT_MAX });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }
 });
 
-router.post('/me/personal-objects', adminAuth, async (req: AuthRequest, res: Response) => {
+router.post('/me/personal-objects', adminAuth, upload.single('idImage'), processImages, async (req: AuthRequest, res: Response) => {
   try {
     const { data, error } = personalObjectData(req.body);
     if (!data) { res.status(400).json({ success: false, message: error }); return; }
-    const count = await prisma.personalObject.count({ where: { userId: req.adminId! } });
-    if (count >= PERSONAL_OBJECT_MAX) { res.status(400).json({ success: false, message: `Ən çox ${PERSONAL_OBJECT_MAX} şəxsi obyekt qeyd etmək olar` }); return; }
-    const object = await prisma.personalObject.create({ data: { ...data, userId: req.adminId! } });
+    const mine = await prisma.personalObject.findMany({ where: { userId: req.adminId! }, select: { status: true, idImage: true } });
+    if (mine.length >= PERSONAL_OBJECT_MAX) { res.status(400).json({ success: false, message: `Ən çox ${PERSONAL_OBJECT_MAX} şəxsi obyekt qeyd etmək olar` }); return; }
+    // Şəxsiyyəti artıq təsdiqlənibsə, yeni obyekt üçün vəsiqə təkrar istənilmir.
+    const verified = mine.find((o) => o.status === 'APPROVED');
+    const file = (req as any).file as Express.Multer.File | undefined;
+    if (!verified && !file) { res.status(400).json({ success: false, message: 'Şəxsiyyət vəsiqənizin şəklini əlavə edin — obyekt yoxlamadan sonra aktivləşir' }); return; }
+    const object = await prisma.personalObject.create({
+      data: { ...data, userId: req.adminId!, idImage: file?.filename || verified?.idImage || null, status: verified ? 'APPROVED' : 'PENDING' },
+      select: personalPublic,
+    });
+    if (!verified) pushAdmins('object', { id: object.id });
     res.status(201).json({ success: true, object });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }
 });
 
-router.put('/me/personal-objects/:id', adminAuth, async (req: AuthRequest, res: Response) => {
+router.put('/me/personal-objects/:id', adminAuth, upload.single('idImage'), processImages, async (req: AuthRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id);
-    const own = await prisma.personalObject.findFirst({ where: { id, userId: req.adminId! }, select: { id: true } });
+    const id = parseInt(String(req.params.id));
+    const own = await prisma.personalObject.findFirst({ where: { id, userId: req.adminId! }, select: { id: true, status: true } });
     if (!own) { res.status(404).json({ success: false, message: 'Obyekt tapılmadı' }); return; }
     // Yalnız aktiv/passiv dəyişirsə, qalan sahələr tələb olunmur.
     if (Object.keys(req.body || {}).length === 1 && typeof req.body.isActive === 'boolean') {
-      const object = await prisma.personalObject.update({ where: { id }, data: { isActive: req.body.isActive } });
+      const object = await prisma.personalObject.update({ where: { id }, data: { isActive: req.body.isActive }, select: personalPublic });
       res.json({ success: true, object }); return;
     }
     const { data, error } = personalObjectData(req.body);
     if (!data) { res.status(400).json({ success: false, message: error }); return; }
-    const object = await prisma.personalObject.update({ where: { id }, data: { ...data, ...(typeof req.body.isActive === 'boolean' && { isActive: req.body.isActive }) } });
+    // Rədd edilmiş obyektə yeni vəsiqə şəkli yüklənəndə yenidən yoxlamaya gedir.
+    const file = (req as any).file as Express.Multer.File | undefined;
+    const recheck = file && own.status !== 'APPROVED' ? { idImage: file.filename, status: 'PENDING', rejectionReason: null } : {};
+    const object = await prisma.personalObject.update({ where: { id }, data: { ...data, ...recheck }, select: personalPublic });
+    if (file && own.status !== 'APPROVED') pushAdmins('object', { id });
     res.json({ success: true, object });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
@@ -808,9 +826,42 @@ router.put('/me/personal-objects/:id', adminAuth, async (req: AuthRequest, res: 
 
 router.delete('/me/personal-objects/:id', adminAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const done = await prisma.personalObject.deleteMany({ where: { id: parseInt(req.params.id), userId: req.adminId! } });
+    const done = await prisma.personalObject.deleteMany({ where: { id: parseInt(String(req.params.id)), userId: req.adminId! } });
     if (!done.count) { res.status(404).json({ success: false, message: 'Obyekt tapılmadı' }); return; }
     res.json({ success: true });
+  } catch (error: any) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+// Admin: şəxsi obyektlərin yoxlanması (vəsiqə şəkli → təsdiq / rədd).
+router.get('/admin/personal-objects', requirePermission('businesses'), async (req: AuthRequest, res: Response) => {
+  try {
+    const status = String(req.query.status || '');
+    const objects = await prisma.personalObject.findMany({
+      where: ['PENDING', 'APPROVED', 'REJECTED'].includes(status) ? { status } : {},
+      include: { user: { select: { id: true, name: true, phone: true, tenderStrikes: true } } },
+      orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+      take: 300,
+    });
+    res.json({ success: true, objects });
+  } catch (error: any) {
+    res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+router.patch('/admin/personal-objects/:id', requirePermission('businesses'), async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseInt(String(req.params.id));
+    const status = req.body?.status === 'APPROVED' ? 'APPROVED' : req.body?.status === 'REJECTED' ? 'REJECTED' : null;
+    if (!status) { res.status(400).json({ success: false, message: 'Qərarı seçin' }); return; }
+    const reason = status === 'REJECTED' ? String(req.body?.reason || '').trim().slice(0, 300) || 'Vəsiqə şəkli aydın deyil' : null;
+    const object = await prisma.personalObject.update({ where: { id }, data: { status, rejectionReason: reason } });
+    const title = status === 'APPROVED' ? `Obyektiniz təsdiqləndi ✅ — «${object.name}»` : `Obyektiniz təsdiqlənmədi — «${object.name}»`;
+    const body = status === 'APPROVED' ? 'İndi seçdiyiniz kateqoriyalarda sorğular sizə göndəriləcək və təklif verə bilərsiniz.' : `Səbəb: ${reason}. Vəsiqə şəklini yenidən yükləyə bilərsiniz.`;
+    await prisma.notification.create({ data: { userId: object.userId, type: 'INQUIRY', title, body, link: '/sorgu?tab=incoming' } }).catch(() => {});
+    pushLive(object.userId, { kind: 'notification', toast: title, tone: status === 'APPROVED' ? 'success' : 'info' });
+    res.json({ success: true, object });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
   }

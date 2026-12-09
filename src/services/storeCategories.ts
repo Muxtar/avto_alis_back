@@ -9,10 +9,12 @@ export const STORE_CATEGORIES = [
   'İş elanları', 'Xidmətlər', 'Turizm, istirahət və məkan', 'Digər',
 ];
 
-/** Gələn siyahıdan yalnız tanınan kateqoriyaları saxlayır (təkrarsız). */
+/** Gələn siyahıdan yalnız tanınan kateqoriyaları saxlayır (təkrarsız). Forma (multipart) ilə JSON sətri də gələ bilər. */
 export function cleanStoreCategories(input: unknown): string[] {
-  if (!Array.isArray(input)) return [];
-  return Array.from(new Set(input.filter((x): x is string => typeof x === 'string' && STORE_CATEGORIES.includes(x))));
+  let list = input;
+  if (typeof list === 'string') { try { list = JSON.parse(list); } catch { list = []; } }
+  if (!Array.isArray(list)) return [];
+  return Array.from(new Set(list.filter((x): x is string => typeof x === 'string' && STORE_CATEGORIES.includes(x))));
 }
 
 export const STORE_CATEGORY_REQUIRED = 'Ən azı bir mağaza kateqoriyası seçin — sorğular bu kateqoriya üzrə göndərilir';

@@ -1,16 +1,22 @@
 // SORĞU / TƏKLİF (tender) məntiqi — saytın əsas axını.
 //
-//   BUY  : alıcı nə almaq istədiyini yazır → şəhərdəki uyğun satıcılara gedir →
-//          satıcılar qiymət verir (bir-birinin qiymətini ANONİM görür) →
-//          vaxt bitəndə ƏN UCUZ təklif qazanır.
-//   SELL : şəxs malını başlanğıc qiymətlə satışa çıxarır → «alış pəncərəsi» açıq olan
-//          mağazalar və digər alıcılar qiymət verir → ƏN BAHA təklif qazanır.
+//   BUY  : alıcı nə almaq istədiyini yazır və MAĞAZA KATEQORİYASINI seçir → şəhərdəki
+//          (və ya bütün ölkədəki) həmin kateqoriyalı obyektlərə gedir → satıcılar qiymət və
+//          şərtlərini (yeni/işlənmiş, zəmanət, çatdırılma, şəkil) yazır; bir-birini ANONİM görür.
+//   SELL : şəxs malını başlanğıc qiymətlə satışa çıxarır → obyektində bu kateqoriyanı
+//          «alıram» kimi seçmiş mağazalar və digər alıcılar qiymət verir.
+//
+// Vaxt bitəndə:
+//   • 1 təklif varsa — o qazanır;
+//   • 2+ təklif varsa — sahib İLK 3 təklifdən birini seçir (SELECTING, 2 saat);
+//     seçməsə ən yaxşı qiymət (BUY — ən ucuz, SELL — ən baha) avtomatik qazanır.
 //
 // Qalibdən sonra:
-//   • təklif satıcının ONLAYN (biznes) elanına bağlıdırsa — mövcud «qiymət təklifi»
-//     alış pəncərəsi açılır: alıcı həmin qiymətlə səbətdən alır (ödəniş, çatdırılma,
-//     komissiya — hamısı adi sifariş axını ilə);
-//   • əks halda — tərəflər arasında sayt daxili söhbət açılır (telefon nömrəsi göstərilmir).
+//   • təklif satıcının ONLAYN (biznes) elanına bağlıdırsa — «qiymət təklifi» alış pəncərəsi
+//     açılır, alıcı səbətdən alır (ödəniş, çatdırılma, komissiya adi sifariş axını ilə);
+//   • əks halda — sayt daxili söhbət açılır (telefon nömrəsi göstərilmir); sahib sonda
+//     «baş tutdu» / «qalib imtina etdi» deyir. İmtina edən tərəfə xəbərdarlıq (strike) yazılır,
+//     qalan təkliflər yenidən seçimə çıxır.
 import { PrismaClient, Prisma } from '@prisma/client';
 import { pushLive } from './live';
 import { emitToUser, isUserOnline } from './callSignaling';
@@ -21,7 +27,7 @@ const prisma = new PrismaClient();
 const MIN = 60 * 1000;
 const H = 60 * MIN;
 
-// Müddəti sorğu sahibi ÖZÜ təyin edir (dəqiqə ilə): 10 dəqiqədən 7 günə qədər.
+// Müddət (dəqiqə): saytda hazır seçimlər — 1 saat, 4 saat, 1 gün, 3 gün.
 export const TENDER_MIN_MINUTES = 10;
 export const TENDER_MAX_MINUTES = 7 * 24 * 60;
 export const TENDER_DEFAULT_MINUTES = 4 * 60;
@@ -34,12 +40,23 @@ export const TENDER_MAX_OPEN = 5;                     // bir istifadəçinin eyn
 export const TENDER_SNIPE_MINUTES = 5;                // son N dəqiqədə təklif gəlsə vaxt uzanır
 export const TENDER_MAX_EXTENSIONS = 12;
 export const TENDER_MIN_STEP = 1;                     // öz təklifini dəyişəndə minimum addım (₼)
+export const TENDER_SELECT_HOURS = 2;                 // vaxt bitəndən sonra sahibin seçim müddəti
+export const TENDER_SELECT_TOP = 3;                   // sahib ilk neçə təklifdən seçir
+export const TENDER_REMIND_MINUTES = 30;              // bitməyə N dəqiqə qalmış xatırlatma
+export const TENDER_MAX_QUESTIONS = 3;                // bir şəxsin bir sorğuya verə biləcəyi sual sayı
 
 export type TenderKind = 'BUY' | 'SELL';
+export const BID_WARRANTIES = ['OFFICIAL', 'STORE', 'NONE'];
 
 async function notify(userId: number, title: string, body: string, link: string) {
   await prisma.notification.create({ data: { userId, type: 'INQUIRY', title, body, link } }).catch(() => {});
   pushLive(userId, { kind: 'notification', toast: title, tone: 'info' });
+}
+async function notifyMany(userIds: number[], title: string, body: string, link: string) {
+  const ids = [...new Set(userIds)];
+  if (!ids.length) return;
+  await prisma.notification.createMany({ data: ids.map((userId) => ({ userId, type: 'INQUIRY', title, body, link })) }).catch(() => {});
+  pushLive(ids, { kind: 'notification', toast: title, tone: 'info' });
 }
 
 /** Tenderin açıq səhifəsi dəyişdi — baxan tərəflərin ekranı özü yenilənsin. */
@@ -49,52 +66,103 @@ function ping(userIds: number[], tenderId: number) {
 
 const ci = (v: string): Prisma.StringFilter => ({ equals: v, mode: 'insensitive' });
 
-/** Sorğu kimə göndərilir. */
-export async function findTargets(t: { kind: string; category: string; city: string; ownerId: number }): Promise<number[]> {
+// ── OBYEKT ÜZRƏ HƏDƏFLƏMƏ ──
+// Hər obyektdə iki siyahı var: activityAreas — «satıram» (alış sorğuları bura gəlir),
+// buyAreas — «alıram» (satılan mallar haqqında xəbər gəlir). Başqa hədəfləmə yolu yoxdur.
+type AreaField = 'activityAreas' | 'buyAreas';
+const areaWhere = (field: AreaField, category: string) => ({ [field]: { has: category } }) as { activityAreas?: Prisma.StringNullableListFilter };
+const liveBusiness = { isActive: true, deletedAt: null, status: 'APPROVED' as const };
+const staffRight = (field: AreaField) => (field === 'activityAreas' ? { canSell: true } : { canBuy: true });
+
+/** Bu kateqoriyada obyekti olanlar: mağaza sahibləri, onların işçiləri və təsdiqli şəxsi obyekt sahibləri. */
+export async function objectUsers(field: AreaField, category: string, city?: string | null): Promise<number[]> {
   const ids = new Set<number>();
-  if (t.kind === 'BUY') {
-    // 1) Həmin şəhərdə bu sahədə işləyən aktiv obyektlərin (mağazaların) sahibləri.
-    const objects = await prisma.businessObject.findMany({
-      where: { isActive: true, deletedAt: null, city: ci(t.city), activityAreas: { has: t.category }, business: { isActive: true, status: 'APPROVED' } },
-      select: { business: { select: { userId: true } } },
-      take: 500,
-    });
-    for (const o of objects) ids.add(o.business.userId);
-    // 1b) VÖEN-siz şəxsi obyektlər (məs. ev ünvanı) — eyni şəhər və mağaza kateqoriyası.
-    const personal = await prisma.personalObject.findMany({
-      where: { isActive: true, city: ci(t.city), activityAreas: { has: t.category } },
+  const place = city ? { city: ci(city) } : {};
+  const objects = await prisma.businessObject.findMany({
+    where: { isActive: true, deletedAt: null, ...areaWhere(field, category), ...place, business: liveBusiness },
+    select: { id: true, businessId: true, business: { select: { userId: true } } },
+    take: 1000,
+  });
+  for (const o of objects) ids.add(o.business.userId);
+  if (objects.length) {
+    // Sorğu yalnız sahibə yox, həmin obyektin (və ya bütün biznesin) işçilərinə də gedir.
+    const staff = await prisma.businessMember.findMany({
+      where: {
+        status: 'ACTIVE', ...staffRight(field),
+        OR: [{ objectId: { in: objects.map((o) => o.id) } }, { objectId: null, businessId: { in: [...new Set(objects.map((o) => o.businessId))] } }],
+      },
       select: { userId: true },
-      take: 500,
+      take: 2000,
     });
-    for (const p of personal) ids.add(p.userId);
-    // 2) Həmin şəhərdə bu kateqoriyada elanı olan doğrulanmış satıcılar.
-    const sellers = await prisma.listing.findMany({
-      where: { ...publicListingWhere(), category: { startsWith: t.category }, city: ci(t.city), user: { sellerVerified: true } },
-      select: { userId: true },
-      distinct: ['userId'],
-      take: 500,
-    });
-    for (const s of sellers) ids.add(s.userId);
-  } else {
-    // SELL: «alış pəncərəsi»ni bu kateqoriya üçün açmış istifadəçilər (şəhər məhdudiyyəti yoxdur).
-    const buyers = await prisma.user.findMany({ where: { tenderBuyCategories: { has: t.category } }, select: { id: true }, take: 1000 });
-    for (const b of buyers) ids.add(b.id);
+    for (const m of staff) ids.add(m.userId);
   }
-  ids.delete(t.ownerId);
+  const personal = await prisma.personalObject.findMany({
+    where: { isActive: true, status: 'APPROVED', ...areaWhere(field, category), ...place },
+    select: { userId: true },
+    take: 1000,
+  });
+  for (const p of personal) ids.add(p.userId);
   return [...ids];
 }
 
+/** İstifadəçinin bu kateqoriyada obyekti varmı (sahib, işçi və ya təsdiqli şəxsi obyekt). */
+export async function hasObjectFor(userId: number, field: AreaField, category: string): Promise<boolean> {
+  const area = areaWhere(field, category);
+  const [own, personal] = await Promise.all([
+    prisma.businessObject.count({ where: { isActive: true, deletedAt: null, ...area, business: { ...liveBusiness, userId } } }),
+    prisma.personalObject.count({ where: { userId, isActive: true, status: 'APPROVED', ...area } }),
+  ]);
+  if (own || personal) return true;
+  const mems = await prisma.businessMember.findMany({ where: { userId, status: 'ACTIVE', ...staffRight(field) }, select: { businessId: true, objectId: true } });
+  if (!mems.length) return false;
+  const n = await prisma.businessObject.count({
+    where: { isActive: true, deletedAt: null, ...area, business: liveBusiness, OR: mems.map((m) => (m.objectId ? { id: m.objectId } : { businessId: m.businessId })) },
+  });
+  return n > 0;
+}
+
+/** Sorğu kimə göndərilir. */
+export async function findTargets(t: { kind: string; category: string; city: string; countrywide?: boolean; ownerId: number }): Promise<number[]> {
+  const ids = t.kind === 'BUY'
+    ? await objectUsers('activityAreas', t.category, t.countrywide ? null : t.city)
+    : await objectUsers('buyAreas', t.category, null);   // SELL: şəhər məhdudiyyəti yoxdur
+  return ids.filter((id) => id !== t.ownerId);
+}
+
+/** Göndərməzdən əvvəl: bu sorğu neçə obyekt sahibinə çatacaq (şəhərdə və bütün ölkədə). */
+export async function tenderReach(kind: string, category: string, city: string, exceptId: number | null) {
+  const field: AreaField = kind === 'BUY' ? 'activityAreas' : 'buyAreas';
+  const [inCity, all] = await Promise.all([objectUsers(field, category, city), objectUsers(field, category, null)]);
+  const n = (ids: number[]) => ids.filter((id) => id !== exceptId).length;
+  return { city: n(inCity), country: n(all) };
+}
+
+/** Etibar göstəricisi: neçə sövdələşməni tamamlayıb, neçəsində sözünü tutmayıb. */
+export async function trustOf(userIds: number[]): Promise<Map<number, { done: number; strikes: number }>> {
+  const ids = [...new Set(userIds)];
+  const out = new Map<number, { done: number; strikes: number }>();
+  if (!ids.length) return out;
+  const [users, owned, won] = await Promise.all([
+    prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, tenderStrikes: true } }),
+    prisma.tender.groupBy({ by: ['ownerId'], where: { ownerId: { in: ids }, status: 'COMPLETED' }, _count: { _all: true } }),
+    prisma.tenderBid.groupBy({ by: ['bidderId'], where: { bidderId: { in: ids }, status: 'WON', tender: { status: 'COMPLETED' } }, _count: { _all: true } }),
+  ]);
+  for (const u of users) out.set(u.id, { done: 0, strikes: u.tenderStrikes });
+  for (const o of owned) { const r = out.get(o.ownerId); if (r) r.done += o._count._all; }
+  for (const w of won) { const r = out.get(w.bidderId); if (r) r.done += w._count._all; }
+  return out;
+}
+
 export async function createTender(ownerId: number, d: {
-  kind: TenderKind; title: string; category: string; subCategory?: string | null; specs?: Record<string, string> | null;
-  condition: string; details?: string | null;
-  quantity: number; city: string; askPrice?: number | null; images?: string[]; durationMinutes: number;
+  kind: TenderKind; title: string; category: string; condition: string; details?: string | null;
+  quantity: number; city: string; countrywide?: boolean; askPrice?: number | null; images?: string[]; durationMinutes: number;
 }) {
-  const open = await prisma.tender.count({ where: { ownerId, status: 'OPEN' } });
+  const open = await prisma.tender.count({ where: { ownerId, status: { in: ['OPEN', 'SELECTING'] } } });
   if (open >= TENDER_MAX_OPEN) throw new Error(`Eyni anda ən çox ${TENDER_MAX_OPEN} açıq sorğunuz ola bilər`);
   const tender = await prisma.tender.create({
     data: {
-      kind: d.kind, ownerId, title: d.title, category: d.category, subCategory: d.subCategory || null, specs: d.specs || undefined, condition: d.condition, details: d.details || null,
-      quantity: d.quantity, city: d.city, askPrice: d.askPrice ?? null, images: d.images || [],
+      kind: d.kind, ownerId, title: d.title, category: d.category, condition: d.condition, details: d.details || null,
+      quantity: d.quantity, city: d.city, countrywide: d.kind === 'BUY' && !!d.countrywide, askPrice: d.askPrice ?? null, images: d.images || [],
       // `durationHours` köhnə sahədir (tam saat) — dəqiq müddət endsAt-dadır.
       durationHours: Math.max(1, Math.round(d.durationMinutes / 60)), endsAt: new Date(Date.now() + d.durationMinutes * MIN),
     },
@@ -103,24 +171,36 @@ export async function createTender(ownerId: number, d: {
   if (targets.length) {
     await prisma.tenderTarget.createMany({ data: targets.map((userId) => ({ tenderId: tender.id, userId })), skipDuplicates: true });
     const title = d.kind === 'BUY' ? `Yeni alış sorğusu: «${d.title}»` : `Satışda: «${d.title}»`;
-    // Qarşı tərəf konkret nə istənildiyini bildirişdən də görsün: «Yaddaş: 256 GB · Rəng: Qara».
-    const want = Object.entries(d.specs || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
-    const where = [d.city, want].filter(Boolean).join(' · ');
+    const where = tender.countrywide ? `${d.city} · bütün ölkə, çatdırılma ilə` : d.city;
     const body = d.kind === 'BUY'
-      ? `${where} · ${d.quantity} ədəd. Qiymət təklifinizi ${durationLabel(d.durationMinutes)} ərzində verin — ən ucuz təklif qazanır.`
-      : `${where} · başlanğıc qiymət ${d.askPrice} ₼. ${durationLabel(d.durationMinutes)} ərzində təklif verin — ən yüksək təklif qazanır.`;
-    await prisma.notification.createMany({ data: targets.map((userId) => ({ userId, type: 'INQUIRY', title, body, link: `/sorgu/${tender.id}` })) }).catch(() => {});
-    pushLive(targets, { kind: 'notification', toast: title, tone: 'info' });
+      ? `${where} · ${d.category} · ${d.quantity} ədəd. Qiymət və şərtlərinizi ${durationLabel(d.durationMinutes)} ərzində yazın.`
+      : `${where} · ${d.category} · başlanğıc qiymət ${d.askPrice} ₼. ${durationLabel(d.durationMinutes)} ərzində təklif verin.`;
+    await notifyMany(targets, title, body, `/sorgu/${tender.id}`);
   }
   return { tender, targetCount: targets.length };
 }
 
-/** Qalibi müəyyən edən sıralama: BUY — ucuzdan bahaya, SELL — bahadan ucuza; bərabərlikdə əvvəl verən. */
+/** Bitmiş sorğunu eyni şərtlərlə yenidən göndər. */
+export async function repeatTender(tenderId: number, ownerId: number) {
+  const t = await prisma.tender.findUnique({ where: { id: tenderId } });
+  if (!t || t.ownerId !== ownerId) throw new Error('Sorğu tapılmadı');
+  if (['OPEN', 'SELECTING', 'AWARDED'].includes(t.status)) throw new Error('Bu sorğu hələ bağlanmayıb');
+  const minutes = Math.min(TENDER_MAX_MINUTES, Math.max(TENDER_MIN_MINUTES, t.durationHours * 60));
+  return createTender(ownerId, {
+    kind: t.kind as TenderKind, title: t.title, category: t.category, condition: t.condition, details: t.details,
+    quantity: t.quantity, city: t.city, countrywide: t.countrywide, askPrice: t.askPrice, images: t.images, durationMinutes: minutes,
+  });
+}
+
+/** Sıralama: BUY — ucuzdan bahaya, SELL — bahadan ucuza; bərabərlikdə əvvəl verən. */
 export function rankBids<T extends { price: number; updatedAt: Date }>(kind: string, bids: T[]): T[] {
   return [...bids].sort((a, b) => (kind === 'BUY' ? a.price - b.price : b.price - a.price) || a.updatedAt.getTime() - b.updatedAt.getTime());
 }
 
-export async function placeBid(tenderId: number, bidderId: number, d: { price: number; message?: string | null; listingId?: number | null }) {
+export async function placeBid(tenderId: number, bidderId: number, d: {
+  price: number; message?: string | null; listingId?: number | null;
+  condition?: string | null; warranty?: string | null; delivery?: boolean; images?: string[];
+}) {
   const tender = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: { where: { status: 'ACTIVE' } } } });
   if (!tender) throw new Error('Sorğu tapılmadı');
   if (tender.ownerId === bidderId) throw new Error('Öz sorğunuza təklif verə bilməzsiniz');
@@ -129,16 +209,24 @@ export async function placeBid(tenderId: number, bidderId: number, d: { price: n
   if (!Number.isFinite(price) || price <= 0) throw new Error('Qiymət düzgün deyil');
 
   const mine = await prisma.tenderBid.findUnique({ where: { tenderId_bidderId: { tenderId, bidderId } } });
+  // Təklifin şərtləri yalnız BUY sorğusunda (təklif verən — satıcıdır) doldurulur.
+  let condition: string | null = null, warranty: string | null = null, delivery = false;
   if (tender.kind === 'BUY') {
-    // Satan tərəf — doğrulanmış satıcı, yaxud bu kateqoriyada şəxsi obyekti olan şəxs.
-    const u = await prisma.user.findUnique({ where: { id: bidderId }, select: { sellerVerified: true } });
-    const personal = u?.sellerVerified ? 1 : await prisma.personalObject.count({ where: { userId: bidderId, isActive: true, activityAreas: { has: tender.category } } });
-    if (!u?.sellerVerified && !personal) throw Object.assign(new Error('Təklif vermək üçün bu kateqoriyada obyektiniz olmalıdır (mağaza və ya şəxsi obyekt)'), { needsVerification: true });
+    // Satan tərəfin bu mağaza kateqoriyasında obyekti olmalıdır (mağaza, işçi və ya təsdiqli şəxsi obyekt).
+    if (!(await hasObjectFor(bidderId, 'activityAreas', tender.category))) {
+      throw Object.assign(new Error(`Təklif vermək üçün «${tender.category}» kateqoriyasında obyektiniz olmalıdır (mağaza və ya təsdiqlənmiş şəxsi obyekt)`), { needsObject: true });
+    }
+    condition = String(d.condition || '').toUpperCase();
+    if (condition !== 'NEW' && condition !== 'USED') throw new Error('Məhsulun vəziyyətini seçin: yeni və ya işlənmiş');
+    if (tender.condition !== 'ANY' && condition !== tender.condition) throw new Error(tender.condition === 'NEW' ? 'Alıcı yalnız yeni məhsul istəyir' : 'Alıcı işlənmiş məhsul istəyir');
+    warranty = String(d.warranty || 'NONE').toUpperCase();
+    if (!BID_WARRANTIES.includes(warranty)) warranty = 'NONE';
+    delivery = !!d.delivery;
     if (tender.askPrice && price > tender.askPrice) throw new Error(`Alıcının maksimum büdcəsi ${tender.askPrice} ₼-dır`);
-    if (mine && mine.status === 'ACTIVE' && price > mine.price - TENDER_MIN_STEP) throw new Error(`Yeni təklif əvvəlkindən ən azı ${TENDER_MIN_STEP} ₼ ucuz olmalıdır (hazırda ${mine.price} ₼)`);
+    if (mine && mine.status === 'ACTIVE' && price > mine.price - TENDER_MIN_STEP && price !== mine.price) throw new Error(`Yeni qiymət əvvəlkindən ən azı ${TENDER_MIN_STEP} ₼ ucuz olmalıdır (hazırda ${mine.price} ₼)`);
   } else {
     if (tender.askPrice && price < tender.askPrice) throw new Error(`Başlanğıc qiymət ${tender.askPrice} ₼-dır — ondan aşağı təklif olmaz`);
-    if (mine && mine.status === 'ACTIVE' && price < mine.price + TENDER_MIN_STEP) throw new Error(`Yeni təklif əvvəlkindən ən azı ${TENDER_MIN_STEP} ₼ yüksək olmalıdır (hazırda ${mine.price} ₼)`);
+    if (mine && mine.status === 'ACTIVE' && price < mine.price + TENDER_MIN_STEP && price !== mine.price) throw new Error(`Yeni qiymət əvvəlkindən ən azı ${TENDER_MIN_STEP} ₼ yüksək olmalıdır (hazırda ${mine.price} ₼)`);
   }
 
   // BUY: satıcı öz elanını bağlaya bilər — onda alış saytda onlayn tamamlanır.
@@ -151,9 +239,12 @@ export async function placeBid(tenderId: number, bidderId: number, d: { price: n
 
   const prevLeader = rankBids(tender.kind, tender.bids)[0];
   const message = d.message ? String(d.message).trim().slice(0, 500) : null;
+  // Yeni şəkil göndərilməyibsə, əvvəlkilər qalır.
+  const images = d.images?.length ? d.images.slice(0, 3) : mine?.images || [];
+  const data = { price, message, listingId, condition, warranty, delivery, images };
   const bid = mine
-    ? await prisma.tenderBid.update({ where: { id: mine.id }, data: { price, message, listingId, status: 'ACTIVE' } })
-    : await prisma.tenderBid.create({ data: { tenderId, bidderId, price, message, listingId } });
+    ? await prisma.tenderBid.update({ where: { id: mine.id }, data: { ...data, status: 'ACTIVE' } })
+    : await prisma.tenderBid.create({ data: { ...data, tenderId, bidderId } });
 
   // Son dəqiqə qaydası: bitməyə az qalıb və təklif gəlib — vaxt uzanır ki, rəqiblər cavab verə bilsin.
   const left = tender.endsAt.getTime() - Date.now();
@@ -168,10 +259,42 @@ export async function placeBid(tenderId: number, bidderId: number, d: { price: n
   const leader = rankBids(tender.kind, [...tender.bids.filter((b) => b.bidderId !== bidderId), bid])[0];
   await notify(tender.ownerId, `Yeni təklif: ${price} ₼ — «${tender.title}»`, tender.kind === 'BUY' ? 'Sorğunuza yeni qiymət təklifi gəldi.' : 'Malınıza yeni qiymət təklifi gəldi.', `/sorgu/${tenderId}`);
   if (prevLeader && prevLeader.bidderId !== bidderId && leader.id === bid.id) {
-    await notify(prevLeader.bidderId, `Təklifiniz geridə qaldı — «${tender.title}»`, tender.kind === 'BUY' ? `Rəqib ${price} ₼ təklif etdi. Qalib olmaq üçün qiyməti endirin.` : `Rəqib ${price} ₼ təklif etdi. Qalib olmaq üçün qiyməti artırın.`, `/sorgu/${tenderId}`);
+    await notify(prevLeader.bidderId, `Təklifiniz geridə qaldı — «${tender.title}»`, tender.kind === 'BUY' ? `Rəqib ${price} ₼ təklif etdi. Önə keçmək üçün qiyməti endirin.` : `Rəqib ${price} ₼ təklif etdi. Önə keçmək üçün qiyməti artırın.`, `/sorgu/${tenderId}`);
   }
   ping([tender.ownerId, ...tender.bids.map((b) => b.bidderId), bidderId], tenderId);
   return { bid, endsAt };
+}
+
+// ── SUAL-CAVAB ──
+// Təfərrüat sərbəst mətndir, ona görə satıcı təklifdən əvvəl anonim sual verə bilir.
+// Sual və cavabı sorğuya baxan hər kəs görür (kimin soruşduğu göstərilmir).
+export async function askQuestion(tenderId: number, askerId: number, raw: unknown) {
+  const text = String(raw || '').trim().slice(0, 300);
+  if (text.length < 3) throw new Error('Sualınızı yazın');
+  const t = await prisma.tender.findUnique({ where: { id: tenderId }, select: { id: true, ownerId: true, status: true, endsAt: true, kind: true, category: true, title: true } });
+  if (!t) throw new Error('Sorğu tapılmadı');
+  if (t.ownerId === askerId) throw new Error('Öz sorğunuza sual verə bilməzsiniz');
+  if (t.status !== 'OPEN' || t.endsAt <= new Date()) throw new Error('Bu sorğunun vaxtı bitib');
+  if (t.kind === 'BUY' && !(await hasObjectFor(askerId, 'activityAreas', t.category))) {
+    throw Object.assign(new Error(`Sual vermək üçün «${t.category}» kateqoriyasında obyektiniz olmalıdır`), { needsObject: true });
+  }
+  const asked = await prisma.tenderQuestion.count({ where: { tenderId, askerId } });
+  if (asked >= TENDER_MAX_QUESTIONS) throw new Error(`Bir sorğuya ən çox ${TENDER_MAX_QUESTIONS} sual vermək olar`);
+  const q = await prisma.tenderQuestion.create({ data: { tenderId, askerId, text } });
+  await notify(t.ownerId, `Sorğunuza sual gəldi — «${t.title}»`, text, `/sorgu/${tenderId}`);
+  ping([t.ownerId, askerId], tenderId);
+  return q;
+}
+
+export async function answerQuestion(tenderId: number, questionId: number, ownerId: number, raw: unknown) {
+  const answer = String(raw || '').trim().slice(0, 500);
+  if (answer.length < 1) throw new Error('Cavabı yazın');
+  const q = await prisma.tenderQuestion.findFirst({ where: { id: questionId, tenderId }, include: { tender: { select: { ownerId: true, title: true, bids: { where: { status: 'ACTIVE' }, select: { bidderId: true } } } } } });
+  if (!q || q.tender.ownerId !== ownerId) throw new Error('Sual tapılmadı');
+  const saved = await prisma.tenderQuestion.update({ where: { id: q.id }, data: { answer, answeredAt: new Date() } });
+  await notify(q.askerId, `Sualınıza cavab verildi — «${q.tender.title}»`, answer, `/sorgu/${tenderId}`);
+  ping([ownerId, q.askerId, ...q.tender.bids.map((b) => b.bidderId)], tenderId);
+  return saved;
 }
 
 /** Tərəflər arasında sayt daxili söhbətə razılaşma mesajı yazır (telefon nömrəsi paylaşılmır). */
@@ -185,10 +308,22 @@ async function postDeal(fromId: number, toId: number, content: string, listingId
   if (m) { emitToUser(toId, 'chat:message', m); emitToUser(fromId, 'chat:message', m); }
 }
 
+/** Vaxt bitdi və bir neçə təklif var — sahib ilk təkliflərdən birini seçir. */
+async function startSelection(t: { id: number; kind: string; title: string; ownerId: number }, bidderIds: number[], again = false) {
+  const moved = await prisma.tender.updateMany({ where: { id: t.id, status: { in: ['OPEN', 'SELECTING'] } }, data: { status: 'SELECTING', selectDeadline: new Date(Date.now() + TENDER_SELECT_HOURS * H) } });
+  if (!moved.count) return;
+  await notify(t.ownerId, again ? `Yenidən seçin — «${t.title}»` : `Vaxt bitdi — qalibi seçin: «${t.title}»`,
+    `İlk ${TENDER_SELECT_TOP} təklifdən birini ${TENDER_SELECT_HOURS} saat ərzində seçin. Seçməsəniz ${t.kind === 'BUY' ? 'ən ucuz' : 'ən yüksək'} təklif avtomatik qazanacaq.`, `/sorgu/${t.id}`);
+  ping([t.ownerId, ...bidderIds], t.id);
+}
+
 /** Qalibi təyin et və alqı-satqını başlat. */
 export async function awardTender(tenderId: number, bidId: number, early = false) {
-  // Yarış şərti: yalnız hələ OPEN olan sorğu bir dəfə bağlanır.
-  const locked = await prisma.tender.updateMany({ where: { id: tenderId, status: 'OPEN' }, data: { status: 'AWARDED', winnerBidId: bidId, payDeadline: new Date(Date.now() + OFFER_BUY_WINDOW_HOURS * H) } });
+  // Yarış şərti: yalnız hələ OPEN/SELECTING olan sorğu bir dəfə bağlanır.
+  const locked = await prisma.tender.updateMany({
+    where: { id: tenderId, status: { in: ['OPEN', 'SELECTING'] }, bids: { some: { id: bidId, status: 'ACTIVE' } } },
+    data: { status: 'AWARDED', winnerBidId: bidId, selectDeadline: null, payDeadline: new Date(Date.now() + OFFER_BUY_WINDOW_HOURS * H) },
+  });
   if (locked.count === 0) return null;
   const tender = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: true } });
   if (!tender) return null;
@@ -223,37 +358,117 @@ export async function awardTender(tenderId: number, bidId: number, early = false
     online ? `${win.price} ₼. Alıcı indi sifariş verə bilər.` : `${win.price} ₼. Alıcı ilə sayt daxili söhbətdə satışı tamamlayın.`,
     online ? `/sorgu/${tenderId}` : `/messages?chat=${buyerId}&seg=BUSINESS`);
   const losers = tender.bids.filter((b) => b.id !== win.id && b.status === 'ACTIVE').map((b) => b.bidderId);
-  for (const id of losers) await notify(id, `Sorğu bağlandı — «${tender.title}»`, `Qalib qiymət: ${win.price} ₼. Təklifiniz qazanmadı.`, `/sorgu/${tenderId}`);
+  await notifyMany(losers, `Sorğu bağlandı — «${tender.title}»`, `Qalib qiymət: ${win.price} ₼. Təklifiniz seçilmədi; qalib imtina etsə, yenidən şansınız olacaq.`, `/sorgu/${tenderId}`);
   ping([tender.ownerId, ...tender.bids.map((b) => b.bidderId)], tenderId);
   return { tenderId, winnerBidId: win.id, online, early };
 }
 
-/** Vaxtı bitmiş sorğuları bağla: təklif varsa qalibi seç, yoxdursa «təklif gəlmədi». */
+/**
+ * Söhbətdə tamamlanan sövdələşmənin nəticəsi.
+ *   done   — yalnız sorğu sahibi təsdiqləyir → COMPLETED.
+ *   failed — sahib deyirsə: qalib sözünü tutmadı → qalibə xəbərdarlıq, qalan təkliflər yenidən seçimə;
+ *            qalib deyirsə: sahib imtina etdi → sahibə xəbərdarlıq, sorğu FAILED.
+ */
+export async function reportDeal(tenderId: number, userId: number, result: 'done' | 'failed') {
+  const t = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: true } });
+  const win = t?.bids.find((b) => b.id === t.winnerBidId);
+  if (!t || !win || t.status !== 'AWARDED') throw new Error('Bu sorğuda gözlənilən sövdələşmə yoxdur');
+  const isOwner = t.ownerId === userId, isWinner = win.bidderId === userId;
+  if (!isOwner && !isWinner) throw new Error('İcazə yoxdur');
+  if (t.priceOfferId) throw new Error('Bu alış saytda onlayn sifarişlə tamamlanır — nəticə avtomatik yazılır');
+  const link = `/sorgu/${tenderId}`;
+  const everyone = [t.ownerId, ...t.bids.map((b) => b.bidderId)];
+  const guard = { id: tenderId, status: 'AWARDED', winnerBidId: win.id };
+
+  if (result === 'done') {
+    if (!isOwner) throw new Error('Sövdələşmənin baş tutduğunu sorğu sahibi təsdiqləyir');
+    const ok = await prisma.tender.updateMany({ where: guard, data: { status: 'COMPLETED' } });
+    if (!ok.count) throw new Error('Sorğunun vəziyyəti dəyişib');
+    await notify(win.bidderId, `Sövdələşmə tamamlandı ✅ — «${t.title}»`, 'Qarşı tərəf alqı-satqının baş tutduğunu təsdiqlədi.', link);
+    ping(everyone, tenderId);
+    return { status: 'COMPLETED' };
+  }
+
+  if (isWinner) {
+    // Sahib imtina etdi / gəlmədi.
+    const ok = await prisma.tender.updateMany({ where: guard, data: { status: 'FAILED' } });
+    if (!ok.count) throw new Error('Sorğunun vəziyyəti dəyişib');
+    await prisma.user.update({ where: { id: t.ownerId }, data: { tenderStrikes: { increment: 1 } } }).catch(() => {});
+    await notify(t.ownerId, `Sövdələşmə baş tutmadı — «${t.title}»`, 'Qalib tərəf bildirdi ki, alqı-satqı sizin tərəfinizdən tamamlanmadı. Bu, etibar göstəricinizdə qeyd olundu.', link);
+    ping(everyone, tenderId);
+    return { status: 'FAILED' };
+  }
+
+  // Qalib sözünü tutmadı — ona xəbərdarlıq, qalan təkliflər yenidən yarışa qayıdır.
+  const rest = t.bids.filter((b) => b.status === 'LOST');
+  const ok = await prisma.tender.updateMany({ where: guard, data: { status: rest.length ? 'SELECTING' : 'FAILED', winnerBidId: null, payDeadline: null } });
+  if (!ok.count) throw new Error('Sorğunun vəziyyəti dəyişib');
+  await prisma.tenderBid.update({ where: { id: win.id }, data: { status: 'DROPPED' } });
+  await prisma.user.update({ where: { id: win.bidderId }, data: { tenderStrikes: { increment: 1 } } }).catch(() => {});
+  await notify(win.bidderId, `Sövdələşmə baş tutmadı — «${t.title}»`, 'Sorğu sahibi bildirdi ki, alqı-satqı sizin tərəfinizdən tamamlanmadı. Bu, etibar göstəricinizdə qeyd olundu.', link);
+  if (!rest.length) { ping(everyone, tenderId); return { status: 'FAILED' }; }
+  await prisma.tenderBid.updateMany({ where: { tenderId, status: 'LOST' }, data: { status: 'ACTIVE' } });
+  await notifyMany(rest.map((b) => b.bidderId), `Yenidən şansınız var — «${t.title}»`, 'Qalib imtina etdi. Təklifiniz yenidən nəzərdən keçirilir.', link);
+  if (rest.length === 1) { await awardTender(tenderId, rest[0].id); return { status: 'AWARDED' }; }
+  await startSelection(t, rest.map((b) => b.bidderId), true);
+  return { status: 'SELECTING' };
+}
+
+/** Vaxtı bitmiş sorğuları bağla, seçim müddəti bitənlərdə qalibi təyin et, xatırlatmaları göndər. */
 export async function settleDueTenders(): Promise<number> {
-  const due = await prisma.tender.findMany({ where: { status: 'OPEN', endsAt: { lte: new Date() } }, include: { bids: { where: { status: 'ACTIVE' } } }, take: 100 });
+  const now = new Date();
+  const due = await prisma.tender.findMany({ where: { status: 'OPEN', endsAt: { lte: now } }, include: { bids: { where: { status: 'ACTIVE' } } }, take: 100 });
   for (const t of due) {
     try {
-      const best = rankBids(t.kind, t.bids)[0];
-      if (best) { await awardTender(t.id, best.id); continue; }
+      if (t.bids.length === 1) { await awardTender(t.id, t.bids[0].id); continue; }
+      if (t.bids.length > 1) { await startSelection(t, t.bids.map((b) => b.bidderId)); continue; }
       const done = await prisma.tender.updateMany({ where: { id: t.id, status: 'OPEN' }, data: { status: 'EXPIRED' } });
       if (done.count) {
-        await notify(t.ownerId, `Sorğunun vaxtı bitdi — «${t.title}»`, 'Bu müddətdə təklif gəlmədi. Sorğunu yenidən göndərə bilərsiniz.', `/sorgu/${t.id}`);
+        await notify(t.ownerId, `Sorğunun vaxtı bitdi — «${t.title}»`, 'Bu müddətdə təklif gəlmədi. Sorğunu bir kliklə yenidən göndərə bilərsiniz.', `/sorgu/${t.id}`);
         ping([t.ownerId], t.id);
       }
     } catch (e: any) {
       console.error('[tender] settle', t.id, e?.message);
     }
   }
-  // Onlayn alış pəncərəsinin nəticəsi: alındı → COMPLETED; müddəti bitdi → FAILED.
-  const awarded = await prisma.tender.findMany({ where: { status: 'AWARDED', priceOfferId: { not: null } }, select: { id: true, priceOfferId: true, ownerId: true, title: true }, take: 200 });
+  // Sahib seçim etmədi — ən yaxşı qiymət avtomatik qazanır.
+  const undecided = await prisma.tender.findMany({ where: { status: 'SELECTING', selectDeadline: { lte: now } }, include: { bids: { where: { status: 'ACTIVE' } } }, take: 100 });
+  for (const t of undecided) {
+    try {
+      const best = rankBids(t.kind, t.bids)[0];
+      if (best) await awardTender(t.id, best.id);
+      else await prisma.tender.updateMany({ where: { id: t.id, status: 'SELECTING' }, data: { status: 'FAILED', selectDeadline: null } });
+    } catch (e: any) {
+      console.error('[tender] select', t.id, e?.message);
+    }
+  }
+  // Onlayn alış pəncərəsinin nəticəsi: alındı → COMPLETED; müddəti bitdi → FAILED (+ alıcıya xəbərdarlıq).
+  const awarded = await prisma.tender.findMany({ where: { status: 'AWARDED', priceOfferId: { not: null } }, select: { id: true, priceOfferId: true, ownerId: true }, take: 200 });
   if (awarded.length) {
     const offers = await prisma.priceOffer.findMany({ where: { id: { in: awarded.map((a) => a.priceOfferId!) } }, select: { id: true, status: true } });
     const st = new Map(offers.map((o) => [o.id, o.status]));
     for (const a of awarded) {
       const s = st.get(a.priceOfferId!);
       if (s === 'USED') await prisma.tender.update({ where: { id: a.id }, data: { status: 'COMPLETED' } });
-      else if (s === 'EXPIRED' || s === 'CANCELLED' || s === 'REJECTED') await prisma.tender.update({ where: { id: a.id }, data: { status: 'FAILED' } });
+      else if (s === 'EXPIRED' || s === 'CANCELLED' || s === 'REJECTED') {
+        const failed = await prisma.tender.updateMany({ where: { id: a.id, status: 'AWARDED' }, data: { status: 'FAILED' } });
+        // Alıcı razılaşdırılmış qiymətlə almadı — sözünü tutmadı.
+        if (failed.count && s === 'EXPIRED') await prisma.user.update({ where: { id: a.ownerId }, data: { tenderStrikes: { increment: 1 } } }).catch(() => {});
+      }
     }
+  }
+  // «Vaxt bitir» xatırlatması — hələ təklif verməmiş obyekt sahiblərinə.
+  const soon = await prisma.tender.findMany({
+    where: { status: 'OPEN', reminderSent: false, endsAt: { gt: now, lte: new Date(now.getTime() + TENDER_REMIND_MINUTES * MIN) }, createdAt: { lte: new Date(now.getTime() - TENDER_REMIND_MINUTES * MIN) } },
+    select: { id: true, title: true, targets: { select: { userId: true } }, bids: { where: { status: 'ACTIVE' }, select: { bidderId: true } } },
+    take: 50,
+  });
+  for (const t of soon) {
+    const once = await prisma.tender.updateMany({ where: { id: t.id, reminderSent: false }, data: { reminderSent: true } });
+    if (!once.count) continue;
+    const bidders = new Set(t.bids.map((b) => b.bidderId));
+    await notifyMany(t.targets.map((x) => x.userId).filter((id) => !bidders.has(id)), `Vaxt bitir ⏳ — «${t.title}»`,
+      `Təklif vermək üçün ${TENDER_REMIND_MINUTES} dəqiqədən az vaxt qalıb.`, `/sorgu/${t.id}`);
   }
   return due.length;
 }

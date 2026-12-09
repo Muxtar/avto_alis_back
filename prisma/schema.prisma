@@ -287,7 +287,9 @@ model User {
   tenderBids          TenderBid[]
   tenderTargets       TenderTarget[]
   // «Alış pəncərəsi»: bu kateqoriyalarda satış sorğularını (fərdi şəxs mal satır) qəbul edir.
-  tenderBuyCategories String[]       @default([])
+  tenderBuyCategories String[]       @default([]) // KÖHNƏ, istifadə olunmur — «alıram» kateqoriyaları indi obyektdədir (buyAreas)
+  tenderStrikes       Int            @default(0) // sorğuda sözünü tutmadığı sövdələşmələrin sayı (etibar göstəricisi)
+  tenderQuestions     TenderQuestion[]
   // VÖEN-siz şəxsi obyektlər (məs. ev ünvanı) — bax: model PersonalObject.
   personalObjects     PersonalObject[]
 }
@@ -1324,7 +1326,12 @@ model PersonalObject {
   city          String
   latitude      Float?
   longitude     Float?
-  activityAreas String[] @default([]) // mağaza kateqoriyaları (ən azı biri)
+  activityAreas String[] @default([]) // SATIRAM — mağaza kateqoriyaları (ən azı biri): alış sorğuları bura gəlir
+  buyAreas      String[] @default([]) // ALIRAM — bu kateqoriyalarda satılan mallar haqqında xəbər gəlir
+  // Şəxsiyyət təsdiqi: vəsiqənin şəkli yüklənir, admin təsdiqləyənə qədər obyekt işləmir.
+  idImage         String?
+  status          String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  rejectionReason String?
   isActive      Boolean  @default(true)
   createdAt     DateTime @default(now())
   user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -1338,7 +1345,8 @@ model BusinessObject {
   businessId          Int
   name                String // obyekt adı (məs. "Aptek №3")
   phone               String? // obyekt telefonu
-  activityAreas       String[]             @default([]) // fəaliyyət sahələri (16 kateqoriya adları)
+  activityAreas       String[]             @default([]) // SATIRAM — mağaza kateqoriyaları (ən azı biri): alış sorğuları bura gəlir
+  buyAreas            String[]             @default([]) // ALIRAM — bu kateqoriyalarda müştərilərdən mal alır
   isActive            Boolean              @default(true) // aktiv/passiv
   deletedAt           DateTime? // admin sildi — sətir tarixçə üçün qalır
   address             String
@@ -2351,14 +2359,17 @@ model Tender {
   details       String?
   quantity      Int            @default(1)
   city          String
+  countrywide   Boolean        @default(false) // şəhərdən asılı olmayaraq bütün ölkədəki mağazalara (çatdırılma ilə)
   askPrice      Float? // BUY: maksimum büdcə (istəyə bağlı) · SELL: başlanğıc (minimum) qiymət
   images        String[]       @default([])
   durationHours Int            @default(4)
   endsAt        DateTime
   extendedCount Int            @default(0) // son dəqiqə uzadılmalarının sayı
-  // OPEN → AWARDED (qalib var, alış gözlənilir) → COMPLETED
+  // OPEN → SELECTING (vaxt bitdi, sahib ilk 3 təklifdən seçir) → AWARDED (qalib var) → COMPLETED
   //      → EXPIRED (təklif gəlmədi) · CANCELLED (sahibi ləğv etdi) · FAILED (alış baş tutmadı)
   status        String         @default("OPEN")
+  selectDeadline DateTime? // SELECTING: bu vaxta qədər seçilməsə ən yaxşı təklif avtomatik qazanır
+  reminderSent  Boolean        @default(false) // «vaxt bitir» xatırlatması göndərilib
   winnerBidId   Int?
   payDeadline   DateTime?
   priceOfferId  Int? // onlayn alış pəncərəsi (PriceOffer) — qalib təklif elana bağlıdırsa
@@ -2367,6 +2378,7 @@ model Tender {
   owner         User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   bids          TenderBid[]
   targets       TenderTarget[]
+  questions     TenderQuestion[]
 
   @@index([status, endsAt])
   @@index([ownerId, createdAt])
@@ -2380,7 +2392,12 @@ model TenderBid {
   price     Float
   message   String?
   listingId Int? // BUY: satıcının öz elanı — varsa alış saytda onlayn tamamlanır
-  status    String   @default("ACTIVE") // ACTIVE | WITHDRAWN | WON | LOST
+  // Təklifin şərtləri (BUY sorğusunda satıcı doldurur) — alıcı təklifləri müqayisə edə bilsin.
+  condition String? // NEW | USED
+  warranty  String? // OFFICIAL | STORE | NONE
+  delivery  Boolean  @default(false) // çatdırılma var
+  images    String[] @default([])
+  status    String   @default("ACTIVE") // ACTIVE | WITHDRAWN | WON | LOST | DROPPED (qalib oldu, amma sözünü tutmadı)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   tender    Tender   @relation(fields: [tenderId], references: [id], onDelete: Cascade)
@@ -2388,6 +2405,21 @@ model TenderBid {
 
   @@unique([tenderId, bidderId])
   @@index([bidderId, status])
+}
+
+// Təklifdən əvvəl satıcının anonim sualı — sual və cavabı sorğuya baxan hər kəs görür.
+model TenderQuestion {
+  id         Int       @id @default(autoincrement())
+  tenderId   Int
+  askerId    Int
+  text       String
+  answer     String?
+  answeredAt DateTime?
+  createdAt  DateTime  @default(now())
+  tender     Tender    @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+  asker      User      @relation(fields: [askerId], references: [id], onDelete: Cascade)
+
+  @@index([tenderId])
 }
 
 // Sorğunun kimə göndərildiyi (bildiriş + «gələn sorğular» siyahısı).
