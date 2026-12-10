@@ -25,11 +25,12 @@ import { getNumber } from './settings';
 const prisma = new PrismaClient();
 
 /** Ödənişin növü: biznes yaratma haqqı, yoxsa Veriff kimlik doğrulaması. */
-export type FeePurpose = 'BUSINESS' | 'VERIFF';
+export type FeePurpose = 'BUSINESS' | 'VERIFF' | 'TENDER';
 
 const FEE_KEY: Record<FeePurpose, string> = {
   BUSINESS: 'business_fee_azn',
   VERIFF: 'veriff_fee_azn',
+  TENDER: 'tender_fee_azn',   // alış sorğusu haqqı — hər sorğu üçün bir dəfə, qaytarılmır
 };
 
 /** Cari tarif (AZN). Admin paneldən dəyişilir. 0 = pulsuz. */
@@ -181,10 +182,12 @@ export async function settleBusinessFee(
         data: {
           userId: f.userId, type: 'SYSTEM',
           title: 'Ödəniş qəbul edildi ✓',
-          body: isVeriff
+          body: f.purpose === 'TENDER'
+            ? `Sorğu haqqı (${f.amount.toFixed(2)} AZN) ödənildi. İndi alış sorğunuzu göndərə bilərsiniz.`
+            : isVeriff
             ? `Kimlik doğrulaması haqqı (${f.amount.toFixed(2)} AZN) ödənildi. İndi Veriff ilə təsdiqi başlada bilərsiniz.`
             : `Biznes yaratma haqqı (${f.amount.toFixed(2)} AZN) ödənildi. İndi biznes müraciətinizi göndərə bilərsiniz.`,
-          link: isVeriff ? '/profile' : '/business',
+          link: f.purpose === 'TENDER' ? '/sorgu' : isVeriff ? '/profile' : '/business',
         },
       }).catch(() => {});
     } else {
@@ -200,4 +203,10 @@ export async function isBusinessFeeRef(where: { gatewayRef?: string; gatewayOrde
   if (where.gatewayOrderId != null) w.gatewayOrderId = where.gatewayOrderId;
   if (Object.keys(w).length === 0) return false;
   return (await prisma.businessFee.count({ where: w })) > 0;
+}
+
+/** Xərclənmiş haqqı geri aç (məs. sorğu yaradılarkən xəta oldu — pul alınıb, xidmət verilməyib). */
+export async function reopenFee(feeId: number | null): Promise<void> {
+  if (!feeId) return;
+  await prisma.businessFee.updateMany({ where: { id: feeId, status: 'USED' }, data: { status: 'PAID', usedAt: null } }).catch(() => {});
 }

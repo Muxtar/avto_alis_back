@@ -243,6 +243,17 @@ export const NUMBERS: NumberDef[] = [
     decimals: 0,
   },
   {
+    key: 'tender_fee_azn',
+    label: 'Alış sorğusu haqqı',
+    description:
+      'Alıcı hər alış sorğusu açanda bu məbləği ödəyir — lazımsız sorğuların qarşısını almaq üçün. Haqq qaytarılmır. Başqasının açıq sorğusuna qoşulmaq (birgə alış) və mal satışa çıxarmaq həmişə pulsuzdur. 0 yazılsa sorğu açmaq da pulsuz olur.',
+    default: 0,
+    min: 0,
+    max: 100,
+    unit: 'AZN',
+    decimals: 2,
+  },
+  {
     key: 'veriff_fee_azn',
     label: 'Veriff ilə kimlik doğrulaması haqqı',
     description:

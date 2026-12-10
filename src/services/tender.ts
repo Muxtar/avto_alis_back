@@ -209,6 +209,7 @@ export async function placeBid(tenderId: number, bidderId: number, d: {
   const tender = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: { where: { status: 'ACTIVE' } } } });
   if (!tender) throw new Error('Sorğu tapılmadı');
   if (tender.ownerId === bidderId) throw new Error('Öz sorğunuza təklif verə bilməzsiniz');
+  if (await prisma.tenderJoin.count({ where: { tenderId, userId: bidderId } })) throw new Error('Bu sorğuya alıcı kimi qoşulmusunuz — təklif verə bilməzsiniz');
   if (tender.status !== 'OPEN' || tender.endsAt <= new Date()) throw new Error('Bu sorğunun vaxtı bitib');
   const price = Math.round(Number(d.price) * 100) / 100;
   if (!Number.isFinite(price) || price <= 0) throw new Error('Qiymət düzgün deyil');
@@ -373,6 +374,57 @@ export async function resolveAutoBids(tenderId: number) {
   ping([t.ownerId, ...t.bids.map((b) => b.bidderId)], tenderId);
 }
 
+// ── BİRGƏ ALIŞ ──
+// Sorğunu açan haqq ödəyir; başqaları açıq alış sorğusuna pulsuz qoşulub öz sayını yazır.
+// Satıcılar ümumi sayı görür, qalib seçiləndə qoşulanlar da eyni qiymətə alır.
+export async function joinTender(tenderId: number, userId: number, rawQty: unknown) {
+  const quantity = Math.min(999, Math.max(1, parseInt(String(rawQty || '1')) || 1));
+  const t = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: { where: { status: 'ACTIVE' }, select: { bidderId: true } }, joins: true } });
+  if (!t) throw new Error('Sorğu tapılmadı');
+  if (t.kind !== 'BUY') throw new Error('Yalnız alış sorğusuna qoşulmaq olar');
+  if (t.ownerId === userId) throw new Error('Bu sizin öz sorğunuzdur');
+  if (t.status !== 'OPEN' || t.endsAt <= new Date()) throw new Error('Bu sorğunun vaxtı bitib');
+  if (t.bids.some((b) => b.bidderId === userId)) throw new Error('Bu sorğuya satıcı kimi təklif vermisiniz — alıcı kimi qoşula bilməzsiniz');
+  const had = t.joins.find((j) => j.userId === userId);
+  await prisma.tenderJoin.upsert({ where: { tenderId_userId: { tenderId, userId } }, create: { tenderId, userId, quantity }, update: { quantity } });
+  const total = t.quantity + t.joins.filter((j) => j.userId !== userId).reduce((n, j) => n + j.quantity, 0) + quantity;
+  const buyers = 1 + t.joins.filter((j) => j.userId !== userId).length + 1;
+  if (!had) {
+    // Həcm artdı — təklif verənlər qiyməti endirə bilər.
+    await notifyMany(t.bids.map((b) => b.bidderId), `Sorğuya yeni alıcı qoşuldu — «${t.title}»`, `İndi ${buyers} alıcı, cəmi ${total} ədəd. Həcm artdı — qiymətinizi endirə bilərsiniz.`, `/sorgu/${tenderId}`);
+    await notify(t.ownerId, `Sorğunuza alıcı qoşuldu — «${t.title}»`, `İndi ${buyers} alıcı, cəmi ${total} ədəd. Çox alıcı olduqca qiymət düşür.`, `/sorgu/${tenderId}`);
+  }
+  ping([t.ownerId, userId, ...t.bids.map((b) => b.bidderId), ...t.joins.map((j) => j.userId)], tenderId);
+  return { quantity, buyers, total };
+}
+
+export async function leaveTender(tenderId: number, userId: number) {
+  const t = await prisma.tender.findUnique({ where: { id: tenderId }, select: { status: true, endsAt: true, ownerId: true } });
+  if (!t || t.status !== 'OPEN' || t.endsAt <= new Date()) throw new Error('Sorğu artıq bağlanıb — qoşulmanı geri götürmək olmur');
+  const r = await prisma.tenderJoin.deleteMany({ where: { tenderId, userId } });
+  if (!r.count) throw new Error('Bu sorğuya qoşulmamısınız');
+  ping([t.ownerId, userId], tenderId);
+}
+
+/** Göndərməzdən əvvəl: eyni məhsul üçün artıq açıq alış sorğuları — onlara pulsuz qoşulmaq olar. */
+export async function similarTenders(title: string, category: string, city: string, exceptId: number | null) {
+  const words = foldText(title).split(' ').filter((w) => w.length > 1 || /\d/.test(w));
+  if (!words.length) return [];
+  const rows = await prisma.tender.findMany({
+    where: { kind: 'BUY', status: 'OPEN', endsAt: { gt: new Date() }, category, ...(exceptId ? { ownerId: { not: exceptId } } : {}), OR: [{ city: ci(city) }, { countrywide: true }] },
+    include: { bids: true, joins: true },
+    orderBy: { createdAt: 'desc' },
+    take: 200,
+  });
+  const need = Math.max(1, Math.ceil(words.length * 0.6));
+  return rows
+    .map((t) => { const hay = ` ${foldText(`${t.title} ${t.details || ''}`)} `; return { t, hit: words.filter((w) => (/^\d+$/.test(w) ? hay.includes(` ${w} `) : hay.includes(` ${w}`))).length }; })
+    .filter((x) => x.hit >= need)
+    .sort((a, b) => b.hit - a.hit)
+    .slice(0, 4)
+    .map((x) => x.t);
+}
+
 // ── SUAL-CAVAB ──
 // Təfərrüat sərbəst mətndir, ona görə satıcı təklifdən əvvəl anonim sual verə bilir.
 // Sual və cavabı sorğuya baxan hər kəs görür (kimin soruşduğu göstərilmir).
@@ -433,7 +485,7 @@ export async function awardTender(tenderId: number, bidId: number, early = false
     data: { status: 'AWARDED', winnerBidId: bidId, selectDeadline: null, payDeadline: new Date(Date.now() + OFFER_BUY_WINDOW_HOURS * H) },
   });
   if (locked.count === 0) return null;
-  const tender = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: true } });
+  const tender = await prisma.tender.findUnique({ where: { id: tenderId }, include: { bids: true, joins: true } });
   if (!tender) return null;
   const win = tender.bids.find((b) => b.id === bidId);
   if (!win) return null;
@@ -465,9 +517,38 @@ export async function awardTender(tenderId: number, bidId: number, early = false
   await notify(sellerId, tender.kind === 'BUY' ? `Təklifiniz qazandı 🏆 — «${tender.title}»` : `Malınız satıldı 🏆 — «${tender.title}»`,
     online ? `${win.price} ₼. Alıcı indi sifariş verə bilər.` : `${win.price} ₼. Alıcı ilə sayt daxili söhbətdə satışı tamamlayın.`,
     online ? `/sorgu/${tenderId}` : `/messages?chat=${buyerId}&seg=BUSINESS`);
+  // BİRGƏ ALIŞ: sorğuya qoşulan alıcılar da eyni satıcıdan eyni qiymətə alır.
+  if (tender.kind === 'BUY') {
+    for (const j of tender.joins) {
+      if (j.userId === sellerId) continue;
+      let bought = false;
+      if (online && win.listingId) {
+        try {
+          const l = await prisma.listing.findUnique({ where: { id: win.listingId }, select: { id: true, price: true } });
+          if (l) {
+            const po = await prisma.priceOffer.create({
+              data: { listingId: l.id, buyerId: j.userId, sellerId, quantity: j.quantity, listPrice: l.price, unitPrice: win.price, message: `Birgə alış — sorğu №${tender.id}: ${tender.title}`.slice(0, 500), source: 'TENDER' },
+            });
+            await openBuyWindow(po.id, win.price, 'SELLER');
+            bought = true;
+          }
+        } catch (e: any) {
+          console.error('[tender] join offer', tender.id, j.userId, e?.message);
+        }
+      }
+      if (!bought) {
+        await postDeal(sellerId, j.userId, `✅ Birgə alış — sorğu №${tender.id}: «${tender.title}» — ${j.quantity} ədəd × ${win.price} ₼. Qoşulduğunuz sorğunun qalib qiyməti sizə də keçərlidir; görüş/çatdırılma və ödənişi burada razılaşaq.`, win.listingId ?? null);
+        await notify(j.userId, `Birgə alışda qiymət müəyyən oldu ✅ — «${tender.title}»`, `${win.price} ₼. Eyni qiymətə almaq üçün satıcı ilə sayt daxili söhbətə keçin.`, `/messages?chat=${sellerId}&seg=BUSINESS`);
+      }
+    }
+    if (tender.joins.length) {
+      const extra = tender.joins.reduce((n, j) => n + j.quantity, 0);
+      await notify(sellerId, `Birgə alış: daha ${tender.joins.length} alıcı — «${tender.title}»`, `Sorğuya qoşulan alıcılar da ${win.price} ₼-ə alacaq (əlavə ${extra} ədəd). Onlarla söhbətlər açıldı.`, `/sorgu/${tenderId}`);
+    }
+  }
   const losers = tender.bids.filter((b) => b.id !== win.id && b.status === 'ACTIVE').map((b) => b.bidderId);
   await notifyMany(losers, `Sorğu bağlandı — «${tender.title}»`, `Qalib qiymət: ${win.price} ₼. Təklifiniz seçilmədi; qalib imtina etsə, yenidən şansınız olacaq.`, `/sorgu/${tenderId}`);
-  ping([tender.ownerId, ...tender.bids.map((b) => b.bidderId)], tenderId);
+  ping([tender.ownerId, ...tender.bids.map((b) => b.bidderId), ...tender.joins.map((j) => j.userId)], tenderId);
   return { tenderId, winnerBidId: win.id, online, early };
 }
 

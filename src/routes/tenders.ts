@@ -12,11 +12,15 @@ import { inquiryLimiter } from '../middleware/rateLimiter';
 import { publicListingWhere } from '../services/listingVisibility';
 import {
   createTender, repeatTender, placeBid, awardTender, reportDeal, settleDueTenders, rankBids, tenderReach, trustOf, hasObjectFor,
-  askQuestion, answerQuestion, BID_WARRANTIES, TENDER_AUTO_RULES_MAX, TENDER_AUTO_STEP,
+  askQuestion, answerQuestion, joinTender, leaveTender, similarTenders, BID_WARRANTIES, TENDER_AUTO_RULES_MAX, TENDER_AUTO_STEP,
   TENDER_MIN_MINUTES, TENDER_MAX_MINUTES, TENDER_DEFAULT_MINUTES, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, TENDER_SELECT_TOP, TENDER_SELECT_HOURS, TENDER_MAX_QUESTIONS,
   type TenderKind,
 } from '../services/tender';
 import { STORE_CATEGORIES } from '../services/storeCategories';
+import { feeState, feeAmount, consumeFee, reopenFee } from '../services/businessFee';
+import { createPayment as createGatewayPayment } from '../services/paymentGateway';
+
+const PUBLIC_BACKEND_URL = process.env.PUBLIC_BACKEND_URL || `http://localhost:${process.env.PORT || 5001}`;
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -34,12 +38,17 @@ function card(t: any, viewerId: number | null) {
   const ranked = rankBids(t.kind, active);
   const mine = viewerId ? (t.bids || []).find((b: BidRow) => b.bidderId === viewerId && b.status !== 'WITHDRAWN') : null;
   const myRank = mine ? ranked.findIndex((b) => b.id === mine.id) + 1 : 0;
+  const joins: { userId: number; quantity: number }[] = t.joins || [];
+  const myJoin = viewerId ? joins.find((j) => j.userId === viewerId) : null;
   return {
     id: t.id, kind: t.kind, title: t.title, category: t.category, condition: t.condition, details: t.details,
     subCategory: t.subCategory ?? null, specs: t.specs ?? null,   // köhnə sorğularda ola bilər
     quantity: t.quantity, city: t.city, countrywide: !!t.countrywide, askPrice: t.askPrice, images: t.images, durationHours: t.durationHours,
     endsAt: t.endsAt, selectDeadline: t.selectDeadline ?? null, status: t.status, createdAt: t.createdAt, payDeadline: t.payDeadline,
     bidCount: active.length, bestPrice: ranked[0]?.price ?? null,
+    // Birgə alış: sorğunu açan + qoşulanlar. Satıcılar ümumi sayı görür.
+    buyers: 1 + joins.length, totalQuantity: t.quantity + joins.reduce((n, j) => n + j.quantity, 0),
+    joined: myJoin ? { quantity: myJoin.quantity } : null,
     isOwner: viewerId === t.ownerId,
     myBid: mine ? { id: mine.id, price: mine.price, status: mine.status, rank: myRank || null } : null,
   };
@@ -75,14 +84,66 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     if (ask !== null && (!Number.isFinite(ask) || ask <= 0)) { res.status(400).json({ success: false, message: 'Qiymət düzgün deyil' }); return; }
     if (kind === 'SELL' && ask === null) { res.status(400).json({ success: false, message: 'Başlanğıc qiyməti yazın' }); return; }
     const files = (req.files as Express.Multer.File[]) || [];
-    const { tender, targetCount } = await createTender(req.adminId!, {
-      kind, title, category, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
-      quantity, city, countrywide: b.countrywide === '1' || b.countrywide === 'true' || b.countrywide === true,
-      askPrice: ask, images: files.map((f) => f.filename), durationMinutes,
-    });
-    res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
+    // ALIŞ sorğusu haqlıdır (tarif admin paneldə; 0 = pulsuz). Satış və başqasının sorğusuna qoşulmaq pulsuzdur.
+    const fee = kind === 'BUY' ? await consumeFee(req.adminId!, null, 'TENDER') : { ok: true, feeId: null };
+    if (!fee.ok) { res.status(402).json({ success: false, needsFee: true, amount: await feeAmount('TENDER'), message: 'Alış sorğusu açmaq üçün sorğu haqqını ödəyin — və ya oxşar açıq sorğuya pulsuz qoşulun' }); return; }
+    try {
+      const { tender, targetCount } = await createTender(req.adminId!, {
+        kind, title, category, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
+        quantity, city, countrywide: b.countrywide === '1' || b.countrywide === 'true' || b.countrywide === true,
+        askPrice: ask, images: files.map((f) => f.filename), durationMinutes,
+      });
+      res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
+    } catch (e) {
+      await reopenFee(fee.feeId);   // sorğu yaranmadı — ödənilmiş haqq yanmır
+      throw e;
+    }
   } catch (e: any) {
     res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+// ── SORĞU HAQQI ── (birdəfəlik haqlar sistemi: services/businessFee.ts, purpose = TENDER)
+router.get('/tenders/fee', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    res.json({ success: true, ...(await feeState(req.adminId!, 'TENDER')) });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+// Ödənişi başlat — şlüz səhifəsinin linkini qaytarır. Ödənildiyi yalnız şlüz callback-i ilə təsdiqlənir.
+router.post('/tenders/fee/pay', inquiryLimiter, adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const amount = await feeAmount('TENDER');
+    if (amount <= 0) { res.status(400).json({ success: false, message: 'Hazırda sorğu açmaq pulsuzdur — ödəniş tələb olunmur.' }); return; }
+    const st = await feeState(req.adminId!, 'TENDER');
+    if (st.paid) { res.status(400).json({ success: false, code: 'ALREADY_PAID', message: 'Ödənilmiş sorğu haqqınız var — sorğunu göndərə bilərsiniz.' }); return; }
+    const pay = await createGatewayPayment({
+      amount, reference: `TF${req.adminId}-${Date.now()}`,
+      title: 'Alış sorğusu haqqı',
+      description: 'Bir alış sorğusunun açılması — birdəfəlik haqq',
+      callbackBase: PUBLIC_BACKEND_URL, language: 'az',
+    });
+    await prisma.businessFee.create({
+      data: { userId: req.adminId!, amount, status: 'UNPAID', purpose: 'TENDER', gatewayProvider: pay.provider, gatewayRef: pay.ref, gatewayOrderId: pay.gatewayOrderId, gatewayPassword: pay.password },
+    });
+    res.json({ success: true, amount, redirectUrl: pay.redirectUrl, reference: pay.ref });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+// GET /tenders/similar?title=&category=&city= — eyni məhsul üçün açıq alış sorğuları (pulsuz qoşulmaq üçün).
+router.get('/tenders/similar', async (req: Request, res: Response) => {
+  try {
+    const title = String(req.query.title || '').trim(), category = String(req.query.category || ''), city = String(req.query.city || '');
+    if (title.length < 3 || !STORE_CATEGORIES.includes(category) || !city) { res.json({ success: true, tenders: [] }); return; }
+    const me = viewer(req);
+    const rows = await similarTenders(title, category, city, me);
+    res.json({ success: true, tenders: rows.map((t) => card(t, me)) });
+  } catch {
+    res.json({ success: true, tenders: [] });
   }
 });
 
@@ -109,7 +170,7 @@ router.get('/tenders/feed', async (req: Request, res: Response) => {
     if (kind === 'BUY' || kind === 'SELL') where.kind = kind;
     if (req.query.city) where.city = { equals: String(req.query.city), mode: 'insensitive' };
     if (req.query.category) where.category = String(req.query.category);
-    const rows = await prisma.tender.findMany({ where, include: { bids: true }, orderBy: { endsAt: 'asc' }, take: 60 });
+    const rows = await prisma.tender.findMany({ where, include: { bids: true, joins: true }, orderBy: { endsAt: 'asc' }, take: 60 });
     res.json({ success: true, tenders: rows.map((t) => card(t, me)) });
   } catch (e: any) {
     res.status(400).json({ success: false, message: e.message });
@@ -120,7 +181,8 @@ router.get('/tenders/feed', async (req: Request, res: Response) => {
 router.get('/tenders/my', adminAuth, async (req: AuthRequest, res: Response) => {
   try {
     await settleDueTenders();
-    const rows = await prisma.tender.findMany({ where: { ownerId: req.adminId! }, include: { bids: true }, orderBy: { createdAt: 'desc' }, take: 100 });
+    // Öz sorğularım + birgə alış üçün qoşulduqlarım.
+    const rows = await prisma.tender.findMany({ where: { OR: [{ ownerId: req.adminId! }, { joins: { some: { userId: req.adminId! } } }] }, include: { bids: true, joins: true }, orderBy: { createdAt: 'desc' }, take: 100 });
     res.json({ success: true, tenders: rows.map((t) => card(t, req.adminId!)) });
   } catch (e: any) {
     res.status(400).json({ success: false, message: e.message });
@@ -135,7 +197,7 @@ router.get('/tenders/incoming', adminAuth, async (req: AuthRequest, res: Respons
     const since = new Date(Date.now() - 14 * 24 * 3600 * 1000);
     const rows = await prisma.tender.findMany({
       where: { ownerId: { not: me }, createdAt: { gte: since }, OR: [{ targets: { some: { userId: me } } }, { bids: { some: { bidderId: me } } }] },
-      include: { bids: true, targets: { where: { userId: me }, select: { seen: true } } },
+      include: { bids: true, joins: true, targets: { where: { userId: me }, select: { seen: true } } },
       orderBy: { createdAt: 'desc' },
       take: 150,
     });
@@ -245,7 +307,7 @@ router.get('/tenders/:id', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) { res.status(400).json({ success: false, message: 'Yanlış ID' }); return; }
     await settleDueTenders();
     const me = viewer(req);
-    const t = await prisma.tender.findUnique({ where: { id }, include: { bids: true, questions: { orderBy: { createdAt: 'asc' } } } });
+    const t = await prisma.tender.findUnique({ where: { id }, include: { bids: true, joins: true, questions: { orderBy: { createdAt: 'asc' } } } });
     if (!t) { res.status(404).json({ success: false, message: 'Sorğu tapılmadı' }); return; }
     const isOwner = me === t.ownerId;
     const live: BidRow[] = t.bids.filter((b) => b.status === 'ACTIVE' || b.status === 'WON' || b.status === 'LOST');
@@ -293,6 +355,8 @@ router.get('/tenders/:id', async (req: Request, res: Response) => {
       success: true,
       tender: {
         ...card(t, me), winnerBidId: t.winnerBidId, priceOfferId: isOwner || iWon ? t.priceOfferId : null, extendedCount: t.extendedCount,
+        // Birgə alışa qoşulan qalibdən sonra satıcı ilə söhbətə keçə bilsin (ad və nömrə göstərilmir).
+        dealSellerId: t.status === 'AWARDED' && t.kind === 'BUY' && t.joins.some((j) => j.userId === me) ? (t.bids.find((b) => b.id === t.winnerBidId)?.bidderId ?? null) : null,
         owner: { total: ownerTotal, ...(trust.get(t.ownerId) || { done: 0, strikes: 0 }) },
         // BUY sorğusuna təklif/sual üçün bu kateqoriyada obyekt lazımdır.
         canOffer: !me || isOwner ? false : t.kind === 'SELL' ? true : await hasObjectFor(me, 'activityAreas', t.category),
@@ -372,8 +436,36 @@ router.post('/tenders/:id/deal', adminAuth, async (req: AuthRequest, res: Respon
 // POST /tenders/:id/repeat — bitmiş sorğunu eyni şərtlərlə yenidən göndər.
 router.post('/tenders/:id/repeat', inquiryLimiter, adminAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { tender, targetCount } = await repeatTender(parseInt(String(req.params.id)), req.adminId!);
-    res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
+    const id = parseInt(String(req.params.id));
+    const old = await prisma.tender.findFirst({ where: { id, ownerId: req.adminId! }, select: { kind: true } });
+    if (!old) { res.status(404).json({ success: false, message: 'Sorğu tapılmadı' }); return; }
+    // Təkrar göndəriş də yeni sorğudur — alış üçün haqq tələb olunur.
+    const fee = old.kind === 'BUY' ? await consumeFee(req.adminId!, null, 'TENDER') : { ok: true, feeId: null };
+    if (!fee.ok) { res.status(402).json({ success: false, needsFee: true, amount: await feeAmount('TENDER'), message: 'Sorğunu yenidən göndərmək üçün sorğu haqqını ödəyin' }); return; }
+    try {
+      const { tender, targetCount } = await repeatTender(id, req.adminId!);
+      res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
+    } catch (e) {
+      await reopenFee(fee.feeId);
+      throw e;
+    }
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+
+// POST /tenders/:id/join { quantity } — BİRGƏ ALIŞ: açıq alış sorğusuna pulsuz qoşul (və ya sayı dəyiş).
+router.post('/tenders/:id/join', inquiryLimiter, adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    res.json({ success: true, ...(await joinTender(parseInt(String(req.params.id)), req.adminId!, req.body?.quantity)) });
+  } catch (e: any) {
+    res.status(400).json({ success: false, message: e.message });
+  }
+});
+router.delete('/tenders/:id/join', adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    await leaveTender(parseInt(String(req.params.id)), req.adminId!);
+    res.json({ success: true });
   } catch (e: any) {
     res.status(400).json({ success: false, message: e.message });
   }

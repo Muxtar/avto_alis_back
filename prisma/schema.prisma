@@ -291,6 +291,7 @@ model User {
   tenderStrikes       Int            @default(0) // sorğuda sözünü tutmadığı sövdələşmələrin sayı (etibar göstəricisi)
   tenderQuestions     TenderQuestion[]
   tenderAutoRules     TenderAutoRule[]
+  tenderJoins         TenderJoin[]
   // VÖEN-siz şəxsi obyektlər (məs. ev ünvanı) — bax: model PersonalObject.
   personalObjects     PersonalObject[]
 }
@@ -1838,7 +1839,7 @@ model BusinessFee {
   userId Int
   amount Float // ödəniş anındakı tarif (sonradan tarif dəyişsə də bu qalır)
 
-  /// BUSINESS = biznes yaratma haqqı · VERIFF = Veriff ilə kimlik doğrulaması · VIP = elanı önə çıxarma · AD = ana səhifə reklamı
+  /// TENDER = alış sorğusu haqqı (lazımsız sorğuların qarşısını alır) · BUSINESS = biznes yaratma haqqı · VERIFF = Veriff ilə kimlik doğrulaması · VIP = elanı önə çıxarma · AD = ana səhifə reklamı
   purpose String @default("BUSINESS")
 
   // UNPAID → PAID (ödənildi, hələ istifadə olunmayıb) → USED (biznes yaradıldı)
@@ -2380,6 +2381,7 @@ model Tender {
   bids          TenderBid[]
   targets       TenderTarget[]
   questions     TenderQuestion[]
+  joins         TenderJoin[]
 
   @@index([status, endsAt])
   @@index([ownerId, createdAt])
@@ -2449,6 +2451,22 @@ model TenderQuestion {
   asker      User      @relation(fields: [askerId], references: [id], onDelete: Cascade)
 
   @@index([tenderId])
+}
+
+// BİRGƏ ALIŞ — başqa alıcı açıq alış sorğusuna PULSUZ qoşulur və öz sayını yazır.
+// Satıcılar ümumi sayı görür (çox alıcı → qiymət düşür); qalib seçiləndə qoşulanlar da
+// eyni satıcıdan eyni qiymətə alır. Sorğu haqqını yalnız sorğunu açan ödəyir.
+model TenderJoin {
+  id        Int      @id @default(autoincrement())
+  tenderId  Int
+  userId    Int
+  quantity  Int      @default(1)
+  createdAt DateTime @default(now())
+  tender    Tender   @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenderId, userId])
+  @@index([userId])
 }
 
 // Sorğunun kimə göndərildiyi (bildiriş + «gələn sorğular» siyahısı).
