@@ -56,6 +56,9 @@ export const listingWriteLimiter = rateLimit(30, 60 * 60 * 1000);
 // Bulk publish (Desktop) — 10 istek / saat (her biri 100 elemana qədər)
 export const bulkLimiter = rateLimit(10, 60 * 60 * 1000);
 
+// Sorğu formasında məhsul adından kateqoriya təyini (Haiku) — xərc qoruması: 60 istek / saat
+export const categoryGuessLimiter = rateLimit(60, 60 * 60 * 1000);
+
 // AI/Inquiry — DeepSeek spam korumas: 20 istek / saat
 export const inquiryLimiter = rateLimit(20, 60 * 60 * 1000);
 

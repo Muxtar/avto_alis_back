@@ -8,7 +8,8 @@ import { PrismaClient, Prisma } from '@prisma/client';
 import { adminAuth, AuthRequest, verifyTokenUserId } from '../middleware/auth';
 import { upload } from '../middleware/upload';
 import { processImages } from '../middleware/imageProcess';
-import { inquiryLimiter } from '../middleware/rateLimiter';
+import { inquiryLimiter, categoryGuessLimiter } from '../middleware/rateLimiter';
+import { guessStoreCategory } from '../services/categoryGuess';
 import { publicListingWhere } from '../services/listingVisibility';
 import {
   createTender, repeatTender, placeBid, awardTender, reportDeal, settleDueTenders, rankBids, tenderReach, trustOf, hasObjectFor,
@@ -132,6 +133,11 @@ router.post('/tenders/fee/pay', inquiryLimiter, adminAuth, async (req: AuthReque
   } catch (e: any) {
     res.status(400).json({ success: false, message: e.message });
   }
+});
+
+// GET /tenders/category?title= — məhsulun adından mağaza kateqoriyası (brauzerin söz lüğəti tanımayanda).
+router.get('/tenders/category', categoryGuessLimiter, async (req: Request, res: Response) => {
+  res.json({ success: true, category: await guessStoreCategory(String(req.query.title || '')) });
 });
 
 // GET /tenders/similar?title=&category=&city= — eyni məhsul üçün açıq alış sorğuları (pulsuz qoşulmaq üçün).
