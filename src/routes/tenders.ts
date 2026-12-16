@@ -8,16 +8,15 @@ import { PrismaClient, Prisma } from '@prisma/client';
 import { adminAuth, AuthRequest, verifyTokenUserId } from '../middleware/auth';
 import { upload } from '../middleware/upload';
 import { processImages } from '../middleware/imageProcess';
-import { inquiryLimiter, categoryGuessLimiter } from '../middleware/rateLimiter';
-import { guessStoreCategory } from '../services/categoryGuess';
+import { inquiryLimiter } from '../middleware/rateLimiter';
 import { publicListingWhere } from '../services/listingVisibility';
-import {
+import { tenderCategories,
   createTender, repeatTender, placeBid, awardTender, reportDeal, settleDueTenders, rankBids, tenderReach, trustOf, hasObjectFor,
   askQuestion, answerQuestion, joinTender, leaveTender, similarTenders, BID_WARRANTIES, TENDER_AUTO_RULES_MAX, TENDER_AUTO_STEP,
   TENDER_MIN_MINUTES, TENDER_MAX_MINUTES, TENDER_DEFAULT_MINUTES, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, TENDER_SELECT_TOP, TENDER_SELECT_HOURS, TENDER_MAX_QUESTIONS,
   type TenderKind,
 } from '../services/tender';
-import { STORE_CATEGORIES } from '../services/storeCategories';
+import { STORE_CATEGORIES, TENDER_MAX_CATEGORIES, cleanStoreCategories, matchingCategories } from '../services/storeCategories';
 import { feeState, feeAmount, consumeFee, reopenFee } from '../services/businessFee';
 import { createPayment as createGatewayPayment } from '../services/paymentGateway';
 
@@ -42,7 +41,7 @@ function card(t: any, viewerId: number | null) {
   const joins: { userId: number; quantity: number }[] = t.joins || [];
   const myJoin = viewerId ? joins.find((j) => j.userId === viewerId) : null;
   return {
-    id: t.id, kind: t.kind, title: t.title, category: t.category, condition: t.condition, details: t.details,
+    id: t.id, kind: t.kind, title: t.title, category: t.category, categories: tenderCategories(t), condition: t.condition, details: t.details,
     subCategory: t.subCategory ?? null, specs: t.specs ?? null,   // köhnə sorğularda ola bilər
     quantity: t.quantity, city: t.city, countrywide: !!t.countrywide, askPrice: t.askPrice, images: t.images, durationHours: t.durationHours,
     endsAt: t.endsAt, selectDeadline: t.selectDeadline ?? null, status: t.status, createdAt: t.createdAt, payDeadline: t.payDeadline,
@@ -59,6 +58,8 @@ const viewer = (req: Request): number | null => {
   const token = (req.headers.authorization || '').replace('Bearer ', '');
   return token ? verifyTokenUserId(token) : null;
 };
+/** Sorğunun mağaza tipləri: `categories` (JSON siyahı) və ya köhnə tək `category`. */
+const requestCategories = (src: any): string[] => cleanStoreCategories(src?.categories ?? (src?.category ? [String(src.category)] : []));
 const fail = (res: Response, e: any) => res.status(e?.needsObject ? 403 : 400).json({ success: false, message: e?.message || 'Xəta baş verdi', needsObject: !!e?.needsObject });
 
 // POST /tenders — yeni sorğu (BUY) və ya satış (SELL). Şəkil hər iki halda əlavə oluna bilər.
@@ -67,7 +68,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     const b = req.body || {};
     const kind: TenderKind = String(b.kind || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
     const title = String(b.title || '').trim().slice(0, 140);
-    const category = String(b.category || '').trim().slice(0, 80);
+    const categories = requestCategories(b);
     const city = String(b.city || '').trim().slice(0, 60);
     let condition = String(b.condition || 'ANY').toUpperCase();
     if (!CONDITIONS.includes(condition)) condition = 'ANY';
@@ -80,7 +81,8 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     const durationMinutes = Math.round(rawMin);
     const ask = b.askPrice !== undefined && b.askPrice !== '' ? Number(b.askPrice) : null;
     if (title.length < 3) { res.status(400).json({ success: false, message: 'Məhsulun adını yazın (ən azı 3 simvol)' }); return; }
-    if (!STORE_CATEGORIES.includes(category)) { res.status(400).json({ success: false, message: 'Mağaza kateqoriyasını seçin' }); return; }
+    if (!categories.length) { res.status(400).json({ success: false, message: 'Sorğunun hansı mağazalara gedəcəyini seçin' }); return; }
+    if (categories.length > TENDER_MAX_CATEGORIES) { res.status(400).json({ success: false, message: `Ən çox ${TENDER_MAX_CATEGORIES} mağaza tipi seçmək olar` }); return; }
     if (!city) { res.status(400).json({ success: false, message: 'Şəhəri seçin' }); return; }
     if (ask !== null && (!Number.isFinite(ask) || ask <= 0)) { res.status(400).json({ success: false, message: 'Qiymət düzgün deyil' }); return; }
     if (kind === 'SELL' && ask === null) { res.status(400).json({ success: false, message: 'Başlanğıc qiyməti yazın' }); return; }
@@ -90,7 +92,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     if (!fee.ok) { res.status(402).json({ success: false, needsFee: true, amount: await feeAmount('TENDER'), message: 'Alış sorğusu açmaq üçün sorğu haqqını ödəyin — və ya oxşar açıq sorğuya pulsuz qoşulun' }); return; }
     try {
       const { tender, targetCount } = await createTender(req.adminId!, {
-        kind, title, category, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
+        kind, title, categories, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
         quantity, city, countrywide: b.countrywide === '1' || b.countrywide === 'true' || b.countrywide === true,
         askPrice: ask, images: files.map((f) => f.filename), durationMinutes,
       });
@@ -135,32 +137,27 @@ router.post('/tenders/fee/pay', inquiryLimiter, adminAuth, async (req: AuthReque
   }
 });
 
-// GET /tenders/category?title= — məhsulun adından mağaza kateqoriyası (brauzerin söz lüğəti tanımayanda).
-router.get('/tenders/category', categoryGuessLimiter, async (req: Request, res: Response) => {
-  res.json({ success: true, category: await guessStoreCategory(String(req.query.title || '')) });
-});
-
-// GET /tenders/similar?title=&category=&city= — eyni məhsul üçün açıq alış sorğuları (pulsuz qoşulmaq üçün).
+// GET /tenders/similar?title=&categories=[JSON]&city= — eyni məhsul üçün açıq alış sorğuları (pulsuz qoşulmaq üçün).
 router.get('/tenders/similar', async (req: Request, res: Response) => {
   try {
-    const title = String(req.query.title || '').trim(), category = String(req.query.category || ''), city = String(req.query.city || '');
-    if (title.length < 3 || !STORE_CATEGORIES.includes(category) || !city) { res.json({ success: true, tenders: [] }); return; }
+    const title = String(req.query.title || '').trim(), categories = requestCategories(req.query), city = String(req.query.city || '');
+    if (title.length < 3 || !categories.length || !city) { res.json({ success: true, tenders: [] }); return; }
     const me = viewer(req);
-    const rows = await similarTenders(title, category, city, me);
+    const rows = await similarTenders(title, categories, city, me);
     res.json({ success: true, tenders: rows.map((t) => card(t, me)) });
   } catch {
     res.json({ success: true, tenders: [] });
   }
 });
 
-// GET /tenders/reach?kind=&category=&city= — göndərməzdən əvvəl: sorğu neçə obyektə çatacaq.
+// GET /tenders/reach?kind=&categories=[JSON]&city= — göndərməzdən əvvəl: sorğu neçə obyektə çatacaq.
 router.get('/tenders/reach', async (req: Request, res: Response) => {
   try {
-    const category = String(req.query.category || '');
+    const categories = requestCategories(req.query);
     const city = String(req.query.city || '');
-    if (!STORE_CATEGORIES.includes(category) || !city) { res.json({ success: true, city: 0, country: 0 }); return; }
+    if (!categories.length || !city) { res.json({ success: true, city: 0, country: 0 }); return; }
     const kind = String(req.query.kind || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
-    res.json({ success: true, ...(await tenderReach(kind, category, city, viewer(req))) });
+    res.json({ success: true, ...(await tenderReach(kind, categories, city, viewer(req))) });
   } catch {
     res.json({ success: true, city: 0, country: 0 });
   }
@@ -175,7 +172,7 @@ router.get('/tenders/feed', async (req: Request, res: Response) => {
     const kind = String(req.query.kind || '').toUpperCase();
     if (kind === 'BUY' || kind === 'SELL') where.kind = kind;
     if (req.query.city) where.city = { equals: String(req.query.city), mode: 'insensitive' };
-    if (req.query.category) where.category = String(req.query.category);
+    if (req.query.category) { const c = matchingCategories([String(req.query.category)]); where.OR = [{ category: { in: c } }, { categories: { hasSome: c } }]; }
     const rows = await prisma.tender.findMany({ where, include: { bids: true, joins: true }, orderBy: { endsAt: 'asc' }, take: 60 });
     res.json({ success: true, tenders: rows.map((t) => card(t, me)) });
   } catch (e: any) {
@@ -247,7 +244,7 @@ function autoRuleData(b: any): { data?: { keywords: string; category: string; st
   const startPrice = Math.round(Number(b?.startPrice) * 100) / 100, minPrice = Math.round(Number(b?.minPrice) * 100) / 100;
   const step = Math.round((Number(b?.step) || TENDER_AUTO_STEP) * 100) / 100;
   if (keywords.length < 3) return { error: 'Məhsulun adını yazın (məs. iphone 17 pro max)' };
-  if (!STORE_CATEGORIES.includes(category)) return { error: 'Mağaza kateqoriyasını seçin' };
+  if (!STORE_CATEGORIES.includes(category)) return { error: 'Mağaza tipini seçin' };
   if (!(startPrice > 0) || !(minPrice > 0)) return { error: 'Normal və minimum qiyməti yazın' };
   if (minPrice > startPrice) return { error: 'Minimum qiymət normal qiymətdən yuxarı ola bilməz' };
   if (step < TENDER_MIN_STEP || step > startPrice) return { error: `Addım ən azı ${TENDER_MIN_STEP} ₼ olmalıdır` };
@@ -270,7 +267,7 @@ router.post('/tenders/auto-rules', adminAuth, async (req: AuthRequest, res: Resp
     const { data, error } = autoRuleData(req.body);
     if (!data) { res.status(400).json({ success: false, message: error }); return; }
     // Avto-təklif yalnız sorğu ala bilən satıcı üçün işləyir — bu kateqoriyada obyekti olmalıdır.
-    if (!(await hasObjectFor(req.adminId!, 'activityAreas', data.category))) { fail(res, { needsObject: true, message: `Avto-təklif üçün «${data.category}» kateqoriyasında obyektiniz olmalıdır (mağaza və ya təsdiqlənmiş şəxsi obyekt)` }); return; }
+    if (!(await hasObjectFor(req.adminId!, 'activityAreas', [data.category]))) { fail(res, { needsObject: true, message: `Avto-təklif üçün «${data.category}» tipində obyektiniz olmalıdır (mağaza və ya təsdiqlənmiş şəxsi obyekt)` }); return; }
     const count = await prisma.tenderAutoRule.count({ where: { userId: req.adminId! } });
     if (count >= TENDER_AUTO_RULES_MAX) { res.status(400).json({ success: false, message: `Ən çox ${TENDER_AUTO_RULES_MAX} qayda yaratmaq olar` }); return; }
     const rule = await prisma.tenderAutoRule.create({ data: { ...data, userId: req.adminId! } });
@@ -365,7 +362,7 @@ router.get('/tenders/:id', async (req: Request, res: Response) => {
         dealSellerId: t.status === 'AWARDED' && t.kind === 'BUY' && t.joins.some((j) => j.userId === me) ? (t.bids.find((b) => b.id === t.winnerBidId)?.bidderId ?? null) : null,
         owner: { total: ownerTotal, ...(trust.get(t.ownerId) || { done: 0, strikes: 0 }) },
         // BUY sorğusuna təklif/sual üçün bu kateqoriyada obyekt lazımdır.
-        canOffer: !me || isOwner ? false : t.kind === 'SELL' ? true : await hasObjectFor(me, 'activityAreas', t.category),
+        canOffer: !me || isOwner ? false : t.kind === 'SELL' ? true : await hasObjectFor(me, 'activityAreas', tenderCategories(t)),
       },
       bids,
       questions: t.questions.map((q) => ({ id: q.id, text: q.text, answer: q.answer, mine: me === q.askerId, createdAt: q.createdAt, answeredAt: q.answeredAt })),

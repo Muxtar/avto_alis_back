@@ -2354,7 +2354,8 @@ model Tender {
   kind          String // BUY | SELL
   ownerId       Int
   title         String
-  category      String // əsas kateqoriya adı
+  category      String // ilk seçilmiş mağaza tipi (ikon və köhnə sorğular üçün)
+  categories    String[]       @default([]) // sorğunun göndərildiyi bütün mağaza tipləri (köhnələrdə boşdur → category)
   subCategory   String? // «Alt kateqoriya» və ya «Alt › Növ» (məs. «Telefonlar › Smartfonlar»)
   specs         Json? // kateqoriyaya xas tələblər: { "Yaddaş": "256 GB", "Rəng": "Qara" }
   condition     String         @default("ANY") // NEW | USED | ANY
