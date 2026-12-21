@@ -5,7 +5,7 @@ import { processImages } from '../middleware/imageProcess';
 import { analyzeImage } from '../services/aiText';
 import { imageToSearchQuery, visionSearchEnabled } from '../services/visionSearchAI';
 import { adminAuth, AuthRequest } from '../middleware/auth';
-import { imageSearchLimiter, webSearchLimiter } from '../middleware/rateLimiter';
+import { imageSearchLimiter, webSearchLimiter, placesSearchLimiter } from '../middleware/rateLimiter';
 import { searchWords, matchesAllWords } from '../services/searchTerms';
 import { allowImageHost } from './media';
 import { webSearch, webSearchEnabled, socialHandle, WebResult, type SearchMode, type SearchScope } from '../services/webSearchAI';
@@ -15,6 +15,7 @@ import { enrichProfiles, isApifyConfigured } from '../services/apifyProfiles';
 import { fetchPreviews, fallbackAvatar, probeProfiles, probeHandle, looksLikeHandle } from '../services/socialPreview';
 import { resolveFlag } from '../services/settings';
 import { reviewStats } from '../services/reviewGating';
+import { searchPlaces, placesEnabled } from '../services/googlePlaces';
 import fs from 'fs';
 
 const router = Router();
@@ -457,6 +458,27 @@ router.get('/search/by-city/:city', async (req: Request, res: Response) => {
     res.json({ success: true, city, sellers, listings });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+// GET /api/places/search?q=&lat=&lng= — saytda qeydiyyatı OLMAYAN obyektlər (Google Places).
+// Hər sorğu pulludur: giriş + saatlıq limit + xidmətin öz gündəlik həddi var.
+// Telefon nömrəsi qaytarılmır. Açar qoyulmayıbsa boş siyahı qayıdır (xəta yox).
+router.get('/places/search', placesSearchLimiter, adminAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    if (!placesEnabled() || q.length < 2) {
+      res.json({ success: true, enabled: placesEnabled(), places: [] });
+      return;
+    }
+    const lat = parseFloat(String(req.query.lat ?? ''));
+    const lng = parseFloat(String(req.query.lng ?? ''));
+    const near = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180
+      ? { latitude: lat, longitude: lng } : null;
+    const out = await searchPlaces(q, near);
+    res.json({ success: true, enabled: true, places: out.places, reason: out.ok ? null : out.reason });
+  } catch {
+    res.json({ success: true, enabled: true, places: [], reason: 'error' });
   }
 });
 
