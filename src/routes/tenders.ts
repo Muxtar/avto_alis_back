@@ -11,7 +11,7 @@ import { processImages } from '../middleware/imageProcess';
 import { inquiryLimiter } from '../middleware/rateLimiter';
 import { publicListingWhere } from '../services/listingVisibility';
 import { tenderCategories,
-  createTender, repeatTender, placeBid, awardTender, reportDeal, settleDueTenders, rankBids, tenderReach, trustOf, hasObjectFor,
+  createTender, pickableObjects, TENDER_MAX_PICKED, repeatTender, placeBid, awardTender, reportDeal, settleDueTenders, rankBids, tenderReach, trustOf, hasObjectFor,
   askQuestion, answerQuestion, joinTender, leaveTender, similarTenders, BID_WARRANTIES, TENDER_AUTO_RULES_MAX, TENDER_AUTO_STEP,
   TENDER_MIN_MINUTES, TENDER_MAX_MINUTES, TENDER_DEFAULT_MINUTES, TENDER_SNIPE_MINUTES, TENDER_MIN_STEP, TENDER_SELECT_TOP, TENDER_SELECT_HOURS, TENDER_MAX_QUESTIONS,
   type TenderKind,
@@ -62,6 +62,28 @@ const viewer = (req: Request): number | null => {
 const requestCategories = (src: any): string[] => cleanStoreCategories(src?.categories ?? (src?.category ? [String(src.category)] : []));
 const fail = (res: Response, e: any) => res.status(e?.needsObject ? 403 : 400).json({ success: false, message: e?.message || 'Xəta baş verdi', needsObject: !!e?.needsObject });
 
+/** İşarələnmiş obyekt açarları: JSON siyahı və ya vergüllə ayrılmış mətn («b12,p5»). */
+const objectKeys = (raw: any): string[] => {
+  let list: unknown = raw;
+  if (typeof raw === 'string') { try { list = JSON.parse(raw); } catch { list = raw.split(','); } }
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map((k) => String(k).trim()).filter((k) => /^[bp]\d{1,9}$/.test(k)))].slice(0, TENDER_MAX_PICKED);
+};
+
+// GET /tenders/objects?kind=&categories=[JSON]&city=&q= — sorğuya uyğun obyektlər (siyahı + xəritə üçün).
+// Telefon və sahib məlumatı qaytarılmır; şəxsi obyektin ünvanı da gizlidir.
+router.get('/tenders/objects', async (req: Request, res: Response) => {
+  try {
+    const categories = requestCategories(req.query);
+    const q = String(req.query.q || '').trim().slice(0, 60);
+    const city = String(req.query.city || '').trim().slice(0, 60);
+    const kind = String(req.query.kind || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+    res.json({ success: true, objects: await pickableObjects(kind, categories, city || null, q, viewer(req)) });
+  } catch {
+    res.json({ success: true, objects: [] });
+  }
+});
+
 // POST /tenders — yeni sorğu (BUY) və ya satış (SELL). Şəkil hər iki halda əlavə oluna bilər.
 router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), processImages, async (req: AuthRequest, res: Response) => {
   try {
@@ -94,7 +116,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
       const { tender, targetCount } = await createTender(req.adminId!, {
         kind, title, categories, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
         quantity, city, countrywide: b.countrywide === '1' || b.countrywide === 'true' || b.countrywide === true,
-        askPrice: ask, images: files.map((f) => f.filename), durationMinutes,
+        askPrice: ask, images: files.map((f) => f.filename), durationMinutes, objectKeys: objectKeys(b.objects),
       });
       res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
     } catch (e) {

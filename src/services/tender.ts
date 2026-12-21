@@ -110,6 +110,75 @@ export async function objectUsers(field: AreaField, categories: string[], city?:
   return [...ids];
 }
 
+// ── OBYEKT SEÇİMİ ── sorğunu göndərən uyğun obyektləri siyahıda və xəritədə görür, istədiklərini işarələyir.
+// Açar: «b12» — biznes obyekti, «p5» — şəxsi obyekt. Şəxsi obyektin ünvanı və koordinatı QAYTARILMIR.
+export const TENDER_MAX_PICKED = 50;
+export interface PickObject {
+  key: string; name: string; city: string; address: string | null;
+  latitude: number | null; longitude: number | null; areas: string[]; personal: boolean;
+}
+const parseKeys = (keys: string[]) => ({
+  b: [...new Set(keys.filter((k) => /^b\d+$/.test(k)).map((k) => parseInt(k.slice(1), 10)))],
+  p: [...new Set(keys.filter((k) => /^p\d+$/.test(k)).map((k) => parseInt(k.slice(1), 10)))],
+});
+
+/** Sorğuya uyğun obyektlər: seçilmiş tiplər üzrə və/və ya ad üzrə axtarış (məs. «aptek»), seçilmiş şəhərdə. */
+export async function pickableObjects(kind: string, categories: string[], city: string | null, q: string, exceptUserId: number | null): Promise<PickObject[]> {
+  const field: AreaField = kind === 'BUY' ? 'activityAreas' : 'buyAreas';
+  const words = foldText(q).split(' ').filter((w) => w.length >= 2);
+  if (!categories.length && !words.length) return [];
+  const area = categories.length ? areaWhere(field, categories) : {};
+  const place = city ? { city: ci(city) } : {};
+  const [objects, personal] = await Promise.all([
+    prisma.businessObject.findMany({
+      where: { isActive: true, deletedAt: null, ...area, ...place, business: exceptUserId ? { ...liveBusiness, userId: { not: exceptUserId } } : liveBusiness },
+      select: { id: true, name: true, city: true, address: true, latitude: true, longitude: true, activityAreas: true, buyAreas: true },
+      orderBy: { id: 'desc' }, take: 400,
+    }),
+    prisma.personalObject.findMany({
+      where: { isActive: true, status: 'APPROVED', ...area, ...place, ...(exceptUserId ? { userId: { not: exceptUserId } } : {}) },
+      select: { id: true, name: true, city: true, activityAreas: true, buyAreas: true },
+      orderBy: { id: 'desc' }, take: 200,
+    }),
+  ]);
+  const rows: PickObject[] = [
+    ...objects.map((o) => ({ key: `b${o.id}`, name: o.name, city: o.city || '', address: o.address || null, latitude: o.latitude, longitude: o.longitude, areas: (o as any)[field] as string[], personal: false })),
+    ...personal.map((o) => ({ key: `p${o.id}`, name: o.name, city: o.city || '', address: null, latitude: null, longitude: null, areas: (o as any)[field] as string[], personal: true })),
+  ];
+  const hit = words.length
+    ? rows.filter((r) => { const text = foldText(`${r.name} ${(r.areas || []).join(' ')}`); return words.every((w) => text.includes(w)); })
+    : rows;
+  return hit.slice(0, 200);
+}
+
+/** İşarələnmiş obyektlərin sahibləri və işçiləri (yalnız aktiv, təsdiqli obyektlər). */
+export async function usersOfObjects(field: AreaField, keys: string[]): Promise<number[]> {
+  const { b, p } = parseKeys(keys.slice(0, TENDER_MAX_PICKED));
+  const ids = new Set<number>();
+  if (b.length) {
+    const objects = await prisma.businessObject.findMany({
+      where: { id: { in: b }, isActive: true, deletedAt: null, business: liveBusiness },
+      select: { id: true, businessId: true, business: { select: { userId: true } } },
+    });
+    for (const o of objects) ids.add(o.business.userId);
+    if (objects.length) {
+      const staff = await prisma.businessMember.findMany({
+        where: {
+          status: 'ACTIVE', ...staffRight(field),
+          OR: [{ objectId: { in: objects.map((o) => o.id) } }, { objectId: null, businessId: { in: [...new Set(objects.map((o) => o.businessId))] } }],
+        },
+        select: { userId: true }, take: 2000,
+      });
+      for (const m of staff) ids.add(m.userId);
+    }
+  }
+  if (p.length) {
+    const personal = await prisma.personalObject.findMany({ where: { id: { in: p }, isActive: true, status: 'APPROVED' }, select: { userId: true } });
+    for (const o of personal) ids.add(o.userId);
+  }
+  return [...ids];
+}
+
 /** İstifadəçinin bu kateqoriyada obyekti varmı (sahib, işçi və ya təsdiqli şəxsi obyekt). */
 export async function hasObjectFor(userId: number, field: AreaField, categories: string[]): Promise<boolean> {
   const area = areaWhere(field, categories);
@@ -161,6 +230,8 @@ export async function trustOf(userIds: number[]): Promise<Map<number, { done: nu
 export async function createTender(ownerId: number, d: {
   kind: TenderKind; title: string; categories: string[]; condition: string; details?: string | null;
   quantity: number; city: string; countrywide?: boolean; askPrice?: number | null; images?: string[]; durationMinutes: number;
+  /** İşarələnmiş obyektlər («b12», «p5»). Boşdursa sorğu seçilmiş tiplərdəki bütün obyektlərə gedir. */
+  objectKeys?: string[];
 }) {
   const open = await prisma.tender.count({ where: { ownerId, status: { in: ['OPEN', 'SELECTING'] } } });
   if (open >= TENDER_MAX_OPEN) throw new Error(`Eyni anda ən çox ${TENDER_MAX_OPEN} açıq sorğunuz ola bilər`);
@@ -172,7 +243,11 @@ export async function createTender(ownerId: number, d: {
       durationHours: Math.max(1, Math.round(d.durationMinutes / 60)), endsAt: new Date(Date.now() + d.durationMinutes * MIN),
     },
   });
-  const targets = await findTargets(tender);
+  const picked = d.objectKeys?.length
+    ? (await usersOfObjects(d.kind === 'BUY' ? 'activityAreas' : 'buyAreas', d.objectKeys)).filter((id) => id !== ownerId)
+    : null;
+  // İşarələnmişlərin heç biri artıq aktiv deyilsə, sorğu boşa getməsin — adi hədəfləməyə qayıdır.
+  const targets = picked?.length ? picked : await findTargets(tender);
   if (targets.length) {
     await prisma.tenderTarget.createMany({ data: targets.map((userId) => ({ tenderId: tender.id, userId })), skipDuplicates: true });
     const title = d.kind === 'BUY' ? `Yeni alış sorğusu: «${d.title}»` : `Satışda: «${d.title}»`;
