@@ -1724,6 +1724,8 @@ model Contact {
   name        String
   phone       String // istifadəçinin yazdığı format
   phoneDigits String // yalnız rəqəmlər — qeydiyyatlı istifadəçi ilə uyğunlaşdırma üçün
+  // Çatdan («Kontaktlara əlavə et») yaranıb: nömrəni sahibi özü yazmayıb, ona görə ona GÖSTƏRİLMİR.
+  hidden      Boolean  @default(false)
   createdAt   DateTime @default(now())
   owner       User     @relation("OwnContacts", fields: [ownerId], references: [id], onDelete: Cascade)
 

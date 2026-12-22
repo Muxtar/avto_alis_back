@@ -20,7 +20,8 @@ function last9(s: string): string {
 }
 
 // Kontaktlara qeydiyyatlı istifadəçiləri bağla (bir sorğu ilə, son 9 rəqəm üzrə).
-async function attachMatches(contacts: { id: number; name: string; phone: string; phoneDigits: string; createdAt: Date }[]) {
+// `hidden` kontaktda (çatdan əlavə olunub) nömrə cavaba düşmür — yalnız ad və istifadəçi.
+async function attachMatches(contacts: { id: number; name: string; phone: string; phoneDigits: string; hidden: boolean; createdAt: Date }[]) {
   if (contacts.length === 0) return [];
   const keys = Array.from(new Set(contacts.map((c) => last9(c.phoneDigits)).filter((k) => k.length >= 7)));
   let matched: { id: number; name: string; avatar: string | null; d9: string }[] = [];
@@ -37,7 +38,7 @@ async function attachMatches(contacts: { id: number; name: string; phone: string
   return contacts.map((c) => {
     const u = byKey.get(last9(c.phoneDigits));
     return {
-      id: c.id, name: c.name, phone: c.phone, createdAt: c.createdAt,
+      id: c.id, name: c.name, phone: c.hidden ? '' : c.phone, hidden: c.hidden, createdAt: c.createdAt,
       // Platformada qeydiyyatlıdırsa — profil/mesaj üçün istifadəçi məlumatı.
       user: u ? { id: u.id, name: u.name, avatar: u.avatar } : null,
     };
@@ -84,11 +85,18 @@ router.post('/me/contacts/from-user', contactLimiter, adminAuth, async (req: Aut
     if (uid === req.adminId) { res.status(400).json({ success: false, message: 'Özünüzü əlavə edə bilməzsiniz' }); return; }
     const target = await prisma.user.findUnique({ where: { id: uid }, select: { id: true, name: true, phone: true } });
     if (!target) { res.status(404).json({ success: false, message: 'İstifadəçi tapılmadı' }); return; }
+    // Yalnız artıq yazışdığınız şəxs əlavə oluna bilər — əks halda istifadəçi ID-lərini sıra ilə
+    // yoxlayıb nömrə toplamaq olardı. Nömrə özü də cavabda göstərilmir (hidden).
+    const talked = await prisma.message.findFirst({
+      where: { conversationId: null, OR: [{ senderId: req.adminId!, receiverId: uid }, { senderId: uid, receiverId: req.adminId! }] },
+      select: { id: true },
+    });
+    if (!talked) { res.status(403).json({ success: false, message: 'Yalnız yazışdığınız şəxsi kontaktlara əlavə edə bilərsiniz' }); return; }
     const pd = digits(target.phone);
     if (pd.length < 7) { res.status(400).json({ success: false, message: 'Bu istifadəçini kontakta əlavə etmək mümkün deyil' }); return; }
     const existing = await prisma.contact.findFirst({ where: { ownerId: req.adminId!, phoneDigits: pd } });
     if (existing) { const [w] = await attachMatches([existing]); res.json({ success: true, contact: w, already: true }); return; }
-    const contact = await prisma.contact.create({ data: { ownerId: req.adminId!, name: name || target.name || 'Kontakt', phone: target.phone, phoneDigits: pd } });
+    const contact = await prisma.contact.create({ data: { ownerId: req.adminId!, name: name || target.name || 'Kontakt', phone: target.phone, phoneDigits: pd, hidden: true } });
     const [withMatch] = await attachMatches([contact]);
     res.status(201).json({ success: true, contact: withMatch });
   } catch (e: any) { res.status(400).json({ success: false, message: e.message }); }
@@ -133,6 +141,7 @@ router.put('/me/contacts/:id', adminAuth, async (req: AuthRequest, res: Response
       if (pd.length < 7) { res.status(400).json({ success: false, message: 'Düzgün nömrə yazın' }); return; }
       data.phone = phone;
       data.phoneDigits = pd;
+      data.hidden = false;   // nömrəni sahibi özü yazdı
     }
     const updated = await prisma.contact.update({ where: { id }, data });
     const [withMatch] = await attachMatches([updated]);
