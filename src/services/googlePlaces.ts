@@ -128,3 +128,34 @@ export async function searchPlaces(
     return { ok: false, reason: 'error', places: [] };
   }
 }
+
+export const isPlaceId = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{10,255}$/.test(v);
+
+/**
+ * Obyektin telefon nömrəsi — YALNIZ admin mağazaya xəbər göndərəndə, bir dəfə soruşulur.
+ * Bahalı tarifdir və nömrə heç yerdə saxlanılmır, heç kimə göstərilmir.
+ */
+export async function placePhone(placeId: string): Promise<{ ok: boolean; phone: string | null; reason?: 'disabled' | 'limit' | 'error' }> {
+  const key = process.env.GOOGLE_PLACES_API_KEY;
+  if (!key) return { ok: false, phone: null, reason: 'disabled' };
+  if (!isPlaceId(placeId)) return { ok: false, phone: null, reason: 'error' };
+  if (!takeQuota()) return { ok: false, phone: null, reason: 'limit' };
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const r = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
+      headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'internationalPhoneNumber,nationalPhoneNumber' },
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    const data: any = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      console.error('[googlePlaces] phone', r.status, data?.error?.status, data?.error?.message);
+      return { ok: false, phone: null, reason: 'error' };
+    }
+    return { ok: true, phone: data?.internationalPhoneNumber || data?.nationalPhoneNumber || null };
+  } catch (e: any) {
+    console.error('[googlePlaces] phone', e?.message);
+    return { ok: false, phone: null, reason: 'error' };
+  }
+}

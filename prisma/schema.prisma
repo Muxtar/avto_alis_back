@@ -2383,10 +2383,33 @@ model Tender {
   targets       TenderTarget[]
   questions     TenderQuestion[]
   joins         TenderJoin[]
+  outreach      TenderOutreach[]
 
   @@index([status, endsAt])
   @@index([ownerId, createdAt])
   @@index([kind, status, city])
+}
+
+// Alıcının sorğu göndərərkən işarələdiyi, SAYTDA OLMAYAN obyekt (Google Places).
+// Admin təsdiqləyəndə nömrə Google-dan bir dəfə soruşulur və mağazaya SMS gedir.
+// Google şərtlərinə görə nömrə və ünvan saxlanılmır — yalnız placeId və ad.
+model TenderOutreach {
+  id         Int       @id @default(autoincrement())
+  tenderId   Int
+  placeId    String
+  name       String
+  status     String    @default("PENDING") // PENDING | SENT | REJECTED
+  sentVia    String? // sms | site (nömrə saytda qeydiyyatlıdır — bildiriş getdi)
+  note       String?
+  sentById   Int?
+  sentByName String?
+  sentAt     DateTime?
+  createdAt  DateTime  @default(now())
+  tender     Tender    @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+
+  @@unique([tenderId, placeId])
+  @@index([status, createdAt])
+  @@index([placeId, status])
 }
 
 model TenderBid {

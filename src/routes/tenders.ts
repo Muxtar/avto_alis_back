@@ -22,6 +22,8 @@ import { createPayment as createGatewayPayment } from '../services/paymentGatewa
 
 const PUBLIC_BACKEND_URL = process.env.PUBLIC_BACKEND_URL || `http://localhost:${process.env.PORT || 5001}`;
 
+import { parsePlaces, addOutreach } from '../services/tenderOutreach';
+
 const router = Router();
 const prisma = new PrismaClient();
 
@@ -118,7 +120,10 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
         quantity, city, countrywide: b.countrywide === '1' || b.countrywide === 'true' || b.countrywide === true,
         askPrice: ask, images: files.map((f) => f.filename), durationMinutes, objectKeys: objectKeys(b.objects),
       });
-      res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount });
+      // Saytda olmayan (Google) obyektlər — admin təsdiqindən sonra SMS ilə xəbər verilir.
+      const places = kind === 'BUY' ? parsePlaces(b.places) : [];
+      const outreachCount = places.length ? await addOutreach(tender.id, places).catch(() => 0) : 0;
+      res.status(201).json({ success: true, tender: card({ ...tender, bids: [] }, req.adminId!), targetCount, outreachCount });
     } catch (e) {
       await reopenFee(fee.feeId);   // sorğu yaranmadı — ödənilmiş haqq yanmır
       throw e;
