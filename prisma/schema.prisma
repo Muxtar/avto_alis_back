@@ -256,6 +256,7 @@ model User {
   contacts      Contact[]      @relation("OwnContacts")
   statuses      Status[]
   statusViews   StatusView[]
+  chatArchives  ChatArchive[]
   pendingInvites PendingInvite[] @relation("PendingInvitesSent")
   blockedUsers  BlockedUser[]  @relation("Blocker") // mənim bloklağım
   blockedBy     BlockedUser[]  @relation("Blocked") // məni bloklayanlar
@@ -2544,4 +2545,16 @@ model StatusView {
 
   @@unique([statusId, viewerId])
   @@index([viewerId])
+}
+
+// Çat siyahısında «Arxivə at» — yalnız həmin istifadəçidə söhbəti əsas siyahıdan gizlədir.
+// chatKey = siyahı sətrinin açarı: "direct-<partnerId>:<SEQMENT>" və ya "group-g<id>".
+model ChatArchive {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  chatKey   String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, chatKey])
 }

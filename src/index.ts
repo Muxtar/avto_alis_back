@@ -49,6 +49,7 @@ import legalRoutes from './routes/legal';
 import veriffRoutes from './routes/veriff';
 import contactsRoutes from './routes/contacts';
 import statusRoutes from './routes/statuses';
+import chatArchiveRoutes from './routes/chatArchive';
 import bannersRoutes from './routes/banners';
 import aiRoutes from './routes/ai';
 import contentRoutes from './routes/content';
@@ -159,6 +160,7 @@ app.use('/api', groupBuyRoutes);
 app.use('/api', veriffRoutes);
 app.use('/api', contactsRoutes);
 app.use('/api', statusRoutes);   // 24 saatlıq statuslar (çat)
+app.use('/api', chatArchiveRoutes);   // çat arxivi (söhbəti siyahıdan gizlətmək)
 app.use('/api', bannersRoutes);
 app.use('/api', aiRoutes);
 app.use('/api', contentRoutes);
