@@ -744,7 +744,8 @@ router.get('/messages/:partnerId', adminAuth, async (req: AuthRequest, res: Resp
     }
     markReadForChat(userId, partnerId).catch(() => {});
 
-    const partner = await prisma.user.findUnique({ where: { id: partnerId }, select: { id: true, name: true, phone: true, type: true, avatar: true } });
+    // Telefon nömrəsi QAYTARILMIR: çatda tərəflər bir-birinin nömrəsini görmür (yalnız özləri kontakt kimi paylaşsa).
+    const partner = await prisma.user.findUnique({ where: { id: partnerId }, select: { id: true, name: true, type: true, avatar: true } });
     res.json({ messages, partner, segment: segment || null, total, hasMore: total > (before ? messages.length : limit) });
   } catch (error: any) {
     res.status(400).json({ success: false, message: error.message });
