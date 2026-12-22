@@ -254,6 +254,8 @@ model User {
   guestBookings Booking[]      @relation("GuestBookings")
   hostBookings  Booking[]      @relation("HostBookings")
   contacts      Contact[]      @relation("OwnContacts")
+  statuses      Status[]
+  statusViews   StatusView[]
   pendingInvites PendingInvite[] @relation("PendingInvitesSent")
   blockedUsers  BlockedUser[]  @relation("Blocker") // mənim bloklağım
   blockedBy     BlockedUser[]  @relation("Blocked") // məni bloklayanlar
@@ -2512,4 +2514,34 @@ model TenderTarget {
 
   @@unique([tenderId, userId])
   @@index([userId, seen])
+}
+
+// STATUS — 24 saatlıq paylaşım (mətn, şəkil və ya video). Çatın «Status» bölməsi.
+// Yalnız müəlliflə 1:1 yazışması olanlar görür (routes/statuses.ts → audience).
+model Status {
+  id        Int          @id @default(autoincrement())
+  userId    Int
+  type      String       @default("TEXT") // TEXT | IMAGE | VIDEO
+  text      String? // mətn statusu və ya şəklin altındakı yazı
+  bg        String? // mətn statusunun fon rəngi
+  mediaUrl  String? // yüklənmiş faylın adı (chat- prefiksi)
+  createdAt DateTime     @default(now())
+  expiresAt DateTime
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  views     StatusView[]
+
+  @@index([userId, expiresAt])
+  @@index([expiresAt])
+}
+
+model StatusView {
+  id        Int      @id @default(autoincrement())
+  statusId  Int
+  viewerId  Int
+  createdAt DateTime @default(now())
+  status    Status   @relation(fields: [statusId], references: [id], onDelete: Cascade)
+  viewer    User     @relation(fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@unique([statusId, viewerId])
+  @@index([viewerId])
 }

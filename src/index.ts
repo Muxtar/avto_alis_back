@@ -48,6 +48,7 @@ import groupBuyRoutes from './routes/groupBuy';
 import legalRoutes from './routes/legal';
 import veriffRoutes from './routes/veriff';
 import contactsRoutes from './routes/contacts';
+import statusRoutes from './routes/statuses';
 import bannersRoutes from './routes/banners';
 import aiRoutes from './routes/ai';
 import contentRoutes from './routes/content';
@@ -157,6 +158,7 @@ app.use('/api', yangoRoutes);
 app.use('/api', groupBuyRoutes);
 app.use('/api', veriffRoutes);
 app.use('/api', contactsRoutes);
+app.use('/api', statusRoutes);   // 24 saatlıq statuslar (çat)
 app.use('/api', bannersRoutes);
 app.use('/api', aiRoutes);
 app.use('/api', contentRoutes);
