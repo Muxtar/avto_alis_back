@@ -1,7 +1,7 @@
 // SAYTDA OLMAYAN MAĞAZAYA XƏBƏR — alıcı sorğu göndərərkən Google siyahısından obyekt işarələyir.
 //
 // Qaydalar (spam şikayətinə qarşı):
-//  • bir sorğuda ən çox 3 belə obyekt;
+//  • bir sorğuda ən çox 10 belə obyekt;
 //  • heç nə avtomatik getmir — admin «Kənar əlaqə» bölməsində təsdiqləyir;
 //  • yalnız SMS və yalnız mobil nömrəyə; nömrə Google-dan göndərmə anında soruşulur,
 //    saxlanılmır və heç kimə (alıcıya, adminə) göstərilmir;
@@ -15,7 +15,7 @@ import { sendSmsText } from './infobipSms';
 
 const prisma = new PrismaClient();
 
-export const OUTREACH_MAX_PER_TENDER = 3;
+export const OUTREACH_MAX_PER_TENDER = 10;   // hər biri ayrıca admin təsdiqindən keçir
 export const OUTREACH_MAX_PER_PLACE = 2;
 export const OUTREACH_GAP_DAYS = 7;
 const DAY = 24 * 60 * 60 * 1000;

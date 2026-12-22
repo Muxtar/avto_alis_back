@@ -2362,6 +2362,11 @@ model Tender {
   details       String?
   quantity      Int            @default(1)
   city          String
+  // Sorğunun məqsədi (yalnız BUY üçün fərqlənir): PURCHASE — mal alışı, BOOKING — bron (yer / xidmət vaxtı),
+  // RESERVE — rezerv (malı mənim üçün saxlayın). SELL həmişə PURCHASE qalır.
+  purpose       String         @default("PURCHASE")
+  wantedAt      DateTime? // bron / rezerv: nə vaxta lazımdır
+  people        Int? // bron: neçə nəfər
   countrywide   Boolean        @default(false) // şəhərdən asılı olmayaraq bütün ölkədəki mağazalara (çatdırılma ilə)
   askPrice      Float? // BUY: maksimum büdcə (istəyə bağlı) · SELL: başlanğıc (minimum) qiymət
   images        String[]       @default([])

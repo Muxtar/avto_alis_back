@@ -45,6 +45,7 @@ function card(t: any, viewerId: number | null) {
   return {
     id: t.id, kind: t.kind, title: t.title, category: t.category, categories: tenderCategories(t), condition: t.condition, details: t.details,
     subCategory: t.subCategory ?? null, specs: t.specs ?? null,   // köhnə sorğularda ola bilər
+    purpose: t.purpose || 'PURCHASE', wantedAt: t.wantedAt ?? null, people: t.people ?? null,
     quantity: t.quantity, city: t.city, countrywide: !!t.countrywide, askPrice: t.askPrice, images: t.images, durationHours: t.durationHours,
     endsAt: t.endsAt, selectDeadline: t.selectDeadline ?? null, status: t.status, createdAt: t.createdAt, payDeadline: t.payDeadline,
     bidCount: active.length, bestPrice: ranked[0]?.price ?? null,
@@ -110,6 +111,16 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
     if (!city) { res.status(400).json({ success: false, message: 'Şəhəri seçin' }); return; }
     if (ask !== null && (!Number.isFinite(ask) || ask <= 0)) { res.status(400).json({ success: false, message: 'Qiymət düzgün deyil' }); return; }
     if (kind === 'SELL' && ask === null) { res.status(400).json({ success: false, message: 'Başlanğıc qiyməti yazın' }); return; }
+    // Bron / rezerv: nə vaxta lazımdır (istəyə bağlı, keçmiş tarix olmaz) və neçə nəfər.
+    const purpose = kind === 'BUY' && ['BOOKING', 'RESERVE'].includes(String(b.purpose || '').toUpperCase()) ? String(b.purpose).toUpperCase() : 'PURCHASE';
+    let wantedAt: Date | null = null;
+    if (purpose !== 'PURCHASE' && b.wantedAt) {
+      const d = new Date(String(b.wantedAt));
+      if (Number.isNaN(d.getTime()) || d.getTime() < Date.now() - 60 * 60 * 1000 || d.getTime() > Date.now() + 366 * 24 * 60 * 60 * 1000) { res.status(400).json({ success: false, message: 'Tarixi düzgün seçin' }); return; }
+      wantedAt = d;
+    }
+    const peopleRaw = parseInt(String(b.people || ''), 10);
+    const people = purpose === 'BOOKING' && Number.isFinite(peopleRaw) && peopleRaw > 0 ? Math.min(999, peopleRaw) : null;
     const files = (req.files as Express.Multer.File[]) || [];
     // ALIŞ sorğusu haqlıdır (tarif admin paneldə; 0 = pulsuz). Satış və başqasının sorğusuna qoşulmaq pulsuzdur.
     const fee = kind === 'BUY' ? await consumeFee(req.adminId!, null, 'TENDER') : { ok: true, feeId: null };
@@ -118,7 +129,7 @@ router.post('/tenders', inquiryLimiter, adminAuth, upload.array('images', 5), pr
       const { tender, targetCount } = await createTender(req.adminId!, {
         kind, title, categories, condition, details: String(b.details || '').trim().slice(0, 1000) || null,
         quantity, city, countrywide: b.countrywide === '1' || b.countrywide === 'true' || b.countrywide === true,
-        askPrice: ask, images: files.map((f) => f.filename), durationMinutes, objectKeys: objectKeys(b.objects),
+        askPrice: ask, images: files.map((f) => f.filename), durationMinutes, objectKeys: objectKeys(b.objects), purpose, wantedAt, people,
       });
       // Saytda olmayan (Google) obyektlər — admin təsdiqindən sonra SMS ilə xəbər verilir.
       const places = kind === 'BUY' ? parsePlaces(b.places) : [];

@@ -230,6 +230,8 @@ export async function trustOf(userIds: number[]): Promise<Map<number, { done: nu
 export async function createTender(ownerId: number, d: {
   kind: TenderKind; title: string; categories: string[]; condition: string; details?: string | null;
   quantity: number; city: string; countrywide?: boolean; askPrice?: number | null; images?: string[]; durationMinutes: number;
+  /** BUY üçün: PURCHASE (alış) | BOOKING (bron) | RESERVE (rezerv). */
+  purpose?: string; wantedAt?: Date | null; people?: number | null;
   /** İşarələnmiş obyektlər («b12», «p5»). Boşdursa sorğu seçilmiş tiplərdəki bütün obyektlərə gedir. */
   objectKeys?: string[];
 }) {
@@ -238,7 +240,8 @@ export async function createTender(ownerId: number, d: {
   const tender = await prisma.tender.create({
     data: {
       kind: d.kind, ownerId, title: d.title, category: d.categories[0], categories: d.categories, condition: d.condition, details: d.details || null,
-      quantity: d.quantity, city: d.city, countrywide: d.kind === 'BUY' && !!d.countrywide, askPrice: d.askPrice ?? null, images: d.images || [],
+      quantity: d.quantity, city: d.city, countrywide: d.kind === 'BUY' && !!d.countrywide,
+      purpose: d.kind === 'BUY' && (d.purpose === 'BOOKING' || d.purpose === 'RESERVE') ? d.purpose : 'PURCHASE', wantedAt: d.kind === 'BUY' ? d.wantedAt ?? null : null, people: d.kind === 'BUY' && d.purpose === 'BOOKING' ? d.people ?? null : null, askPrice: d.askPrice ?? null, images: d.images || [],
       // `durationHours` köhnə sahədir (tam saat) — dəqiq müddət endsAt-dadır.
       durationHours: Math.max(1, Math.round(d.durationMinutes / 60)), endsAt: new Date(Date.now() + d.durationMinutes * MIN),
     },
@@ -250,7 +253,7 @@ export async function createTender(ownerId: number, d: {
   const targets = picked?.length ? picked : await findTargets(tender);
   if (targets.length) {
     await prisma.tenderTarget.createMany({ data: targets.map((userId) => ({ tenderId: tender.id, userId })), skipDuplicates: true });
-    const title = d.kind === 'BUY' ? `Yeni alış sorğusu: «${d.title}»` : `Satışda: «${d.title}»`;
+    const title = d.kind !== 'BUY' ? `Satışda: «${d.title}»` : tender.purpose === 'BOOKING' ? `Yeni bron sorğusu: «${d.title}»` : tender.purpose === 'RESERVE' ? `Yeni rezerv sorğusu: «${d.title}»` : `Yeni alış sorğusu: «${d.title}»`;
     const where = tender.countrywide ? `${d.city} · bütün ölkə, çatdırılma ilə` : d.city;
     const body = d.kind === 'BUY'
       ? `${where} · ${d.categories.join(', ')} · ${d.quantity} ədəd. Qiymət və şərtlərinizi ${durationLabel(d.durationMinutes)} ərzində yazın.`
@@ -271,6 +274,7 @@ export async function repeatTender(tenderId: number, ownerId: number) {
   return createTender(ownerId, {
     kind: t.kind as TenderKind, title: t.title, categories: tenderCategories(t), condition: t.condition, details: t.details,
     quantity: t.quantity, city: t.city, countrywide: t.countrywide, askPrice: t.askPrice, images: t.images, durationMinutes: minutes,
+    purpose: t.purpose, wantedAt: t.wantedAt && t.wantedAt.getTime() > Date.now() ? t.wantedAt : null, people: t.people,
   });
 }
 
