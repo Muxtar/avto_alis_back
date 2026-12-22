@@ -131,31 +131,48 @@ export async function searchPlaces(
 
 export const isPlaceId = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{10,255}$/.test(v);
 
+export interface PlaceInfo { name: string | null; address: string | null; phone: string | null; website: string | null; mapsUrl: string | null; }
+
 /**
- * Obyektin telefon nömrəsi — YALNIZ admin mağazaya xəbər göndərəndə, bir dəfə soruşulur.
- * Bahalı tarifdir və nömrə heç yerdə saxlanılmır, heç kimə göstərilmir.
+ * Obyekt haqqında Google-dakı məlumat (telefon, ünvan, sayt) — YALNIZ admin üçün, sorğu anında.
+ * Bahalı tarifdir; cavab bazaya yazılmır və alıcıya heç vaxt göstərilmir.
  */
-export async function placePhone(placeId: string): Promise<{ ok: boolean; phone: string | null; reason?: 'disabled' | 'limit' | 'error' }> {
+export async function placeInfo(placeId: string): Promise<{ ok: boolean; info: PlaceInfo | null; reason?: 'disabled' | 'limit' | 'error' }> {
   const key = process.env.GOOGLE_PLACES_API_KEY;
-  if (!key) return { ok: false, phone: null, reason: 'disabled' };
-  if (!isPlaceId(placeId)) return { ok: false, phone: null, reason: 'error' };
-  if (!takeQuota()) return { ok: false, phone: null, reason: 'limit' };
+  if (!key) return { ok: false, info: null, reason: 'disabled' };
+  if (!isPlaceId(placeId)) return { ok: false, info: null, reason: 'error' };
+  if (!takeQuota()) return { ok: false, info: null, reason: 'limit' };
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
-    const r = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
-      headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'internationalPhoneNumber,nationalPhoneNumber' },
+    const r = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}?languageCode=az`, {
+      headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'displayName,formattedAddress,internationalPhoneNumber,nationalPhoneNumber,websiteUri,googleMapsUri' },
       signal: ctrl.signal,
     });
     clearTimeout(timer);
     const data: any = await r.json().catch(() => ({}));
     if (!r.ok) {
-      console.error('[googlePlaces] phone', r.status, data?.error?.status, data?.error?.message);
-      return { ok: false, phone: null, reason: 'error' };
+      console.error('[googlePlaces] info', r.status, data?.error?.status, data?.error?.message);
+      return { ok: false, info: null, reason: 'error' };
     }
-    return { ok: true, phone: data?.internationalPhoneNumber || data?.nationalPhoneNumber || null };
+    return {
+      ok: true,
+      info: {
+        name: data?.displayName?.text ? String(data.displayName.text) : null,
+        address: data?.formattedAddress ? String(data.formattedAddress) : null,
+        phone: data?.internationalPhoneNumber || data?.nationalPhoneNumber || null,
+        website: data?.websiteUri ? String(data.websiteUri) : null,
+        mapsUrl: data?.googleMapsUri ? String(data.googleMapsUri) : null,
+      },
+    };
   } catch (e: any) {
-    console.error('[googlePlaces] phone', e?.message);
-    return { ok: false, phone: null, reason: 'error' };
+    console.error('[googlePlaces] info', e?.message);
+    return { ok: false, info: null, reason: 'error' };
   }
+}
+
+/** Obyektin telefon nömrəsi (SMS göndərişi üçün). */
+export async function placePhone(placeId: string): Promise<{ ok: boolean; phone: string | null; reason?: 'disabled' | 'limit' | 'error' }> {
+  const r = await placeInfo(placeId);
+  return { ok: r.ok, phone: r.info?.phone ?? null, reason: r.reason };
 }

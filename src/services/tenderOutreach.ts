@@ -148,3 +148,14 @@ export async function rejectOutreach(id: number, admin: { id: number; name: stri
   await close(id, note || 'Admin göndərməyi lazım bilmədi', admin);
   return true;
 }
+
+/** Admin mağazaya özü xəbər verib (zəng, WhatsApp və s.) — sətir «göndərildi» kimi bağlanır. */
+export async function markOutreachManual(id: number, admin: { id: number; name: string }, note: string): Promise<boolean> {
+  const o = await prisma.tenderOutreach.findUnique({ where: { id }, include: { tender: { select: { id: true, title: true, ownerId: true } } } });
+  if (!o || o.status !== 'PENDING') return false;
+  await prisma.tenderOutreach.update({ where: { id }, data: { status: 'SENT', sentVia: 'manual', note: note || null, sentById: admin.id, sentByName: admin.name, sentAt: new Date() } });
+  await prisma.notification.create({
+    data: { userId: o.tender.ownerId, type: 'SYSTEM', title: 'Mağazaya xəbər verildi', body: `«${o.name}» mağazasına «${o.tender.title.slice(0, 80)}» sorğunuz barədə xəbər verildi.`, link: `/sorgu/${o.tender.id}` },
+  }).catch(() => {});
+  return true;
+}

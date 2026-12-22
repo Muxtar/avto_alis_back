@@ -3,8 +3,9 @@ import { Router, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { requirePermission, AuthRequest } from '../middleware/auth';
 import { isSmsConfigured } from '../services/infobipSms';
-import { placesEnabled } from '../services/googlePlaces';
-import { outreachText, sendOutreach, rejectOutreach } from '../services/tenderOutreach';
+import { placesEnabled, placeInfo } from '../services/googlePlaces';
+import { normalizeAzPhone, phoneKeyOf } from '../services/externalPhone';
+import { outreachText, sendOutreach, rejectOutreach, markOutreachManual } from '../services/tenderOutreach';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -50,6 +51,30 @@ router.post('/admin/tender-outreach/:id/reject', requirePermission('outreach'), 
   try {
     const ok = await rejectOutreach(parseInt(String(req.params.id)), who(req), String(req.body?.note || '').trim().slice(0, 300));
     res.status(ok ? 200 : 400).json({ success: ok, message: ok ? 'Bağlandı' : 'Bu sətir artıq bağlanıb' });
+  } catch (e: any) { res.status(400).json({ success: false, message: e.message }); }
+});
+
+// Mağaza haqqında Google-dakı məlumat (telefon, ünvan, sayt) — yalnız adminə, sorğu anında; bazaya yazılmır.
+router.get('/admin/tender-outreach/:id/info', requirePermission('outreach'), async (req: AuthRequest, res: Response) => {
+  try {
+    const o = await prisma.tenderOutreach.findUnique({ where: { id: parseInt(String(req.params.id)) }, select: { placeId: true } });
+    if (!o) { res.status(404).json({ success: false, message: 'Tapılmadı' }); return; }
+    const r = await placeInfo(o.placeId);
+    if (!r.ok || !r.info) {
+      res.status(400).json({ success: false, message: r.reason === 'disabled' ? 'Google açarı qoşulmayıb' : r.reason === 'limit' ? 'Google üçün gündəlik hədd dolub — sabah yenidən cəhd edin' : 'Google məlumat qaytarmadı' });
+      return;
+    }
+    const mobile = normalizeAzPhone(r.info.phone);
+    const optedOut = mobile ? !!(await prisma.phoneOptOut.findUnique({ where: { phoneKey: phoneKeyOf(mobile) } })) : false;
+    res.json({ success: true, info: { ...r.info, mobile: !!mobile, optedOut } });
+  } catch (e: any) { res.status(400).json({ success: false, message: e.message }); }
+});
+
+// Admin mağazaya özü xəbər verib (zəng, WhatsApp).
+router.post('/admin/tender-outreach/:id/manual', requirePermission('outreach'), async (req: AuthRequest, res: Response) => {
+  try {
+    const ok = await markOutreachManual(parseInt(String(req.params.id)), who(req), String(req.body?.note || '').trim().slice(0, 300));
+    res.status(ok ? 200 : 400).json({ success: ok, message: ok ? 'Xəbər verildi kimi işarələndi' : 'Bu sətir artıq bağlanıb' });
   } catch (e: any) { res.status(400).json({ success: false, message: e.message }); }
 });
 
